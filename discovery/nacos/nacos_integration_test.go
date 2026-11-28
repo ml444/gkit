@@ -20,10 +20,10 @@ func TestNacosRegistry_Integration(t *testing.T) {
 		Image:        "nacos/nacos-server:v2.3.2",
 		ExposedPorts: []string{"8848/tcp"},
 		Env: map[string]string{
-			"MODE":                       "standalone",
-			"NACOS_AUTH_ENABLE":          "false",
-			"JVM_XMS":                    "256m",
-			"JVM_XMX":                    "256m",
+			"MODE":              "standalone",
+			"NACOS_AUTH_ENABLE": "false",
+			"JVM_XMS":           "256m",
+			"JVM_XMX":           "256m",
 		},
 		WaitingFor: wait.ForHTTP("/nacos/v1/console/health/readiness").WithPort("8848/tcp").WithStartupTimeout(3 * time.Minute),
 	}

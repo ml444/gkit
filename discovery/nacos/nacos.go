@@ -2,8 +2,10 @@ package nacos
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nacos-group/nacos-sdk-go/v2/clients"
@@ -25,12 +27,17 @@ type namingClient interface {
 }
 
 type NacosRegistry struct {
-	client       namingClient
-	serviceMap   sync.Map
-	deregisterCh chan string
-	timeout      time.Duration
-	cacheTTL     time.Duration
-	closeOnce    sync.Once
+	client          namingClient
+	serviceMap      sync.Map
+	opMu            sync.Mutex
+	closed          atomic.Bool
+	subscriptions   sync.Map
+	closeErr        error
+	timeout         time.Duration
+	cacheTTL        time.Duration
+	closeOnce       sync.Once
+	clientCloseOnce sync.Once
+	ownsClient      bool
 }
 
 // cacheEntry holds cached instances with an expiry so stale entries are
@@ -41,6 +48,13 @@ type cacheEntry struct {
 }
 
 type NacosRegistryOption func(*NacosRegistry)
+
+// WithClientOwnership controls whether Close shuts down the SDK client.
+// The registry owns an injected client by default; disable this for a shared
+// client. A client created by NewNacosRegistry is always owned by the registry.
+func WithClientOwnership(owned bool) NacosRegistryOption {
+	return func(r *NacosRegistry) { r.ownsClient = owned }
+}
 
 func WithTimeout(timeout time.Duration) NacosRegistryOption {
 	return func(r *NacosRegistry) {
@@ -65,7 +79,7 @@ func NewNacosRegistry(serverConfigs []constant.ServerConfig, clientConfig consta
 	if err != nil {
 		return nil, fmt.Errorf("failed to create nacos client: %w", err)
 	}
-	return NewNacosRegistryWithClient(client, options...)
+	return NewNacosRegistryWithClient(client, append(options, WithClientOwnership(true))...)
 }
 
 func NewNacosRegistryWithClient(client naming_client.INamingClient, options ...NacosRegistryOption) (*NacosRegistry, error) {
@@ -74,21 +88,16 @@ func NewNacosRegistryWithClient(client naming_client.INamingClient, options ...N
 
 func newNacosRegistry(client namingClient, options ...NacosRegistryOption) (*NacosRegistry, error) {
 	registry := &NacosRegistry{
-		client:       client,
-		deregisterCh: make(chan string, 100),
-		timeout:      5 * time.Second,
-		cacheTTL:     10 * time.Second,
+		client:     client,
+		ownsClient: true,
+
+		timeout:  5 * time.Second,
+		cacheTTL: 10 * time.Second,
 	}
 
 	for _, option := range options {
 		option(registry)
 	}
-
-	go func() {
-		for serviceName := range registry.deregisterCh {
-			registry.serviceMap.Delete(serviceName)
-		}
-	}()
 
 	return registry, nil
 }
@@ -114,6 +123,11 @@ func toDiscoveryInstances(serviceName string, instances []model.Instance) []disc
 }
 
 func (r *NacosRegistry) Register(ctx context.Context, instance discovery.ServiceInstancer) error {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	if r.closed.Load() {
+		return discovery.ErrClosed
+	}
 	if instance == nil {
 		return fmt.Errorf("instance cannot be nil")
 	}
@@ -156,6 +170,11 @@ func (r *NacosRegistry) Register(ctx context.Context, instance discovery.Service
 }
 
 func (r *NacosRegistry) Deregister(ctx context.Context, instance discovery.ServiceInstancer) error {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	if r.closed.Load() {
+		return discovery.ErrClosed
+	}
 	if instance == nil {
 		return fmt.Errorf("instance cannot be nil")
 	}
@@ -184,14 +203,13 @@ func (r *NacosRegistry) Deregister(ctx context.Context, instance discovery.Servi
 
 	r.serviceMap.Delete(instance.GetName())
 
-	select {
-	case r.deregisterCh <- instance.GetName():
-	default:
-	}
 	return nil
 }
 
 func (r *NacosRegistry) GetServiceInstances(ctx context.Context, serviceName string) ([]discovery.ServiceInstancer, error) {
+	if r.closed.Load() {
+		return nil, discovery.ErrClosed
+	}
 	if v, ok := r.serviceMap.Load(serviceName); ok {
 		if entry, ok := v.(*cacheEntry); ok && r.cacheTTL > 0 && time.Now().Before(entry.expireAt) {
 			return copyInstances(entry.instances), nil
@@ -238,23 +256,97 @@ func (r *NacosRegistry) storeCache(serviceName string, instances []discovery.Ser
 
 func (r *NacosRegistry) Close() error {
 	r.closeOnce.Do(func() {
-		close(r.deregisterCh)
+		r.closed.Store(true)
+		if !r.opMu.TryLock() {
+			// Interrupt an SDK operation before waiting for its lock. In the
+			// uncontended case, unsubscribe before closing the SDK transport.
+			r.shutdownClient()
+			r.opMu.Lock()
+		}
+		defer r.opMu.Unlock()
+		defer r.shutdownClient()
+		if client, ok := r.client.(interface {
+			Unsubscribe(*vo.SubscribeParam) error
+		}); ok {
+			r.subscriptions.Range(func(key, value any) bool {
+				r.closeErr = errors.Join(r.closeErr, client.Unsubscribe(value.(*vo.SubscribeParam)))
+				r.subscriptions.Delete(key)
+				return true
+			})
+		}
 	})
-	return nil
+	return r.closeErr
+}
+
+func (r *NacosRegistry) shutdownClient() {
+	if r.ownsClient {
+		r.clientCloseOnce.Do(func() {
+			if client, ok := r.client.(interface{ CloseClient() }); ok {
+				client.CloseClient()
+			}
+		})
+	}
+}
+
+type subscriptionCallback struct {
+	mu              sync.Mutex
+	active, pending bool
+	instances       []discovery.ServiceInstancer
 }
 
 func (r *NacosRegistry) Subscribe(serviceName string, listener func([]discovery.ServiceInstancer)) error {
-	return r.client.Subscribe(&vo.SubscribeParam{
-		ServiceName: serviceName,
-		SubscribeCallback: func(services []model.Instance, err error) {
-			if err != nil {
-				return
+	callback := &subscriptionCallback{}
+	param := &vo.SubscribeParam{ServiceName: serviceName, GroupName: constant.DEFAULT_GROUP, SubscribeCallback: func(services []model.Instance, err error) {
+		if err != nil || r.closed.Load() {
+			return
+		}
+		instances := toDiscoveryInstances(serviceName, services)
+		r.storeCache(serviceName, instances)
+		callback.mu.Lock()
+		if !callback.active {
+			// The SDK may call back inline while Subscribe owns opMu. Defer
+			// user code until that call finishes so listeners may call Close.
+			callback.pending, callback.instances = true, copyInstances(instances)
+			callback.mu.Unlock()
+			return
+		}
+		callback.mu.Unlock()
+		if listener != nil && !r.closed.Load() {
+			listener(copyInstances(instances))
+		}
+	}}
+	if err := func() error {
+		r.opMu.Lock()
+		defer r.opMu.Unlock()
+		if r.closed.Load() {
+			return discovery.ErrClosed
+		}
+		r.subscriptions.Store(param, param)
+		// The SDK mutates param and uses its callback address as identity.
+		// Serialize SDK access and release the lock even if it panics.
+		if err := r.client.Subscribe(param); err != nil {
+			r.subscriptions.Delete(param)
+			if client, ok := r.client.(interface {
+				Unsubscribe(*vo.SubscribeParam) error
+			}); ok {
+				err = errors.Join(err, client.Unsubscribe(param))
 			}
-			discoveryInstances := toDiscoveryInstances(serviceName, services)
-			r.storeCache(serviceName, discoveryInstances)
-			if listener != nil {
-				listener(copyInstances(discoveryInstances))
-			}
-		},
-	})
+			return err
+		}
+		return nil
+	}(); err != nil {
+		return err
+	}
+	callback.mu.Lock()
+	callback.active = true
+	pending, instances := callback.pending, callback.instances
+	callback.instances = nil
+	callback.mu.Unlock()
+	if pending && listener != nil && !r.closed.Load() {
+		listener(instances)
+	}
+	if r.closed.Load() {
+		return discovery.ErrClosed
+	}
+	return nil
 }

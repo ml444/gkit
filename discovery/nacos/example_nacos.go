@@ -30,7 +30,7 @@ func ExampleNacosRegistry() {
 	}
 
 	// Create nacos registry with options
-	registry, err := NewNacosRegistry(serverConfigs, clientConfig, 
+	registry, err := NewNacosRegistry(serverConfigs, clientConfig,
 		WithTimeout(3*time.Second), // Set operation timeout
 	)
 	if err != nil {
