@@ -1,4 +1,6 @@
 # gkit
+
+[Optimization changes and API migration examples](docs/optimization/2026-11-19-migration.md)
 [中文](README_CN.md)
 
 `GKit` is a microservice framework that integrates `HTTP` and `GRPC` communication protocols. 

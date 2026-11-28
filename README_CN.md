@@ -1,5 +1,7 @@
 # gkit
 
+[全面优化实施记录与新 API 迁移示例](docs/optimization/2026-11-19-migration.md)
+
 [English](README.md)
 
 
