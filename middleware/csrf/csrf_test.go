@@ -6,8 +6,10 @@ import (
 	"testing"
 )
 
-func TestCSRF_SkipsBearerByDefault(t *testing.T) {
-	h := HTTPMiddleware(DefaultOptions())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestCSRF_SkipsBearerWhenEnabled(t *testing.T) {
+	opt := DefaultOptions()
+	opt.SkipBearer = true
+	h := HTTPMiddleware(opt)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
@@ -21,7 +23,9 @@ func TestCSRF_SkipsBearerByDefault(t *testing.T) {
 
 func TestCSRF_EnforcesWhenBearerDisabled(t *testing.T) {
 	opt := DefaultOptions()
-	opt.SkipBearer = false
+	if opt.SkipBearer {
+		t.Fatal("default must protect cookie/session apps")
+	}
 	h := HTTPMiddleware(opt)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))

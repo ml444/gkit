@@ -17,9 +17,9 @@ var ErrCSRF = errorx.CreateError(403, 40302, "CSRF: token mismatch")
 type Options struct {
 	CookieName string
 	HeaderName string
-	// SkipSafe skips GET/HEAD/OPTIONS when true (default true).
+	// SkipSafe skips GET/HEAD/OPTIONS when true (DefaultOptions enables it).
 	SkipSafe bool
-	// SkipBearer skips CSRF when Authorization: Bearer is present (default true).
+	// SkipBearer skips CSRF when Authorization: Bearer is present (default false).
 	// Pure Bearer/token APIs do not need double-submit CSRF; enable CSRF only for cookie/session web apps.
 	//
 	// SECURITY NOTE: for hybrid apps that authenticate with BOTH a session cookie
