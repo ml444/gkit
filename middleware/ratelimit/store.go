@@ -13,9 +13,11 @@ type Store interface {
 
 // MemoryStore is an in-process fixed-window limiter store.
 type MemoryStore struct {
-	mu      sync.Mutex
-	windows map[string]*memWindow
-	stopCh  chan struct{} // 用于优雅关闭清理协程
+	mu        sync.Mutex
+	windows   map[string]*memWindow
+	closeOnce sync.Once
+	doneCh    chan struct{}
+	stopCh    chan struct{} // 用于优雅关闭清理协程
 }
 
 type memWindow struct {
@@ -27,7 +29,10 @@ type memWindow struct {
 
 // NewMemoryStore creates an in-memory rate limit store.
 func NewMemoryStore(cleanupInterval time.Duration) *MemoryStore {
-	s := &MemoryStore{windows: make(map[string]*memWindow)}
+	if cleanupInterval <= 0 {
+		cleanupInterval = time.Minute
+	}
+	s := &MemoryStore{windows: make(map[string]*memWindow), stopCh: make(chan struct{}), doneCh: make(chan struct{})}
 	go s.cleanup(cleanupInterval)
 	return s
 }
@@ -57,6 +62,7 @@ func (s *MemoryStore) Allow(_ context.Context, key string, period time.Duration,
 
 // cleanup 定期清理过期的限流记录
 func (s *MemoryStore) cleanup(interval time.Duration) {
+	defer close(s.doneCh)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -80,5 +86,6 @@ func (s *MemoryStore) cleanup(interval time.Duration) {
 
 // Close 关闭 Store 时停止清理协程
 func (s *MemoryStore) Close() {
-	close(s.stopCh)
+	s.closeOnce.Do(func() { close(s.stopCh) })
+	<-s.doneCh
 }

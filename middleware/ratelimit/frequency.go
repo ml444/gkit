@@ -42,6 +42,7 @@ type LimitCfg struct {
 }
 
 type periodLimit struct {
+	mu        sync.Mutex
 	period    int64
 	limit     uint64
 	timestamp *atomic.Int64
@@ -60,17 +61,14 @@ func newPeriodLimit(period int64, limit uint64) *periodLimit {
 }
 
 func (p *periodLimit) over(now int64) bool {
-	ts := p.timestamp.Load()
-	if ts+p.period <= now {
-		// Window expired: let exactly one goroutine claim the reset via CAS,
-		// so concurrent callers at the boundary do not all reset the window.
-		if p.timestamp.CompareAndSwap(ts, now) {
-			p.count.Store(1)
-			return false
-		}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.timestamp.Load()+p.period <= now {
+		p.timestamp.Store(now)
+		p.count.Store(1)
+		return false
 	}
-	count := p.count.Add(1)
-	return count > p.limit
+	return p.count.Add(1) > p.limit
 }
 
 type freqLimiter struct {
@@ -218,8 +216,12 @@ func FrequencyLimitWithOptions(rls []*LimitCfg, opts ...Option) middleware.Middl
 	o := applyOptions(opts)
 	// If a distributed/custom Store is configured via WithStore, use the
 	// store-backed limiter so the option is actually honored.
-	if o.Store != nil {
-		return FrequencyLimitWithStore(o.Store, rls, opts...)
+	if o.Store != nil || o.RuleIDs != nil {
+		mw, err := NewFrequencyLimit(rls, func(dst *Options) { *dst = o })
+		if err != nil {
+			panic(err)
+		}
+		return mw
 	}
 	lSet := newLimitSet(rls...)
 	return func(handler middleware.ServiceHandler) middleware.ServiceHandler {
@@ -241,42 +243,15 @@ func FrequencyLimitWithOptions(rls []*LimitCfg, opts ...Option) middleware.Middl
 
 // FrequencyLimitWithStore uses Store for distributed limiting while preserving LimitCfg matching.
 func FrequencyLimitWithStore(store Store, rls []*LimitCfg, opts ...Option) middleware.Middleware {
-	o := applyOptions(opts)
 	if store == nil {
 		panic("store instance must be configured")
 	}
-	o.Store = store
-	return func(handler middleware.ServiceHandler) middleware.ServiceHandler {
-		return func(ctx context.Context, req interface{}) (rsp interface{}, err error) {
-			tr, ok := transport.FromContext(ctx)
-			if !ok {
-				if o.FailOpen {
-					return handler(ctx, req)
-				}
-				return nil, ErrLimitExceed
-			}
-			key := tr.Path()
-			for _, cfg := range rls {
-				if !matchCfg(cfg, key) {
-					continue
-				}
-				for _, f := range cfg.Freqs {
-					storeKey := RateLimitKey(o.ServiceName, key, f.Period)
-					allowed, allowErr := o.Store.Allow(ctx, storeKey, f.Period, f.Limit)
-					if allowErr != nil {
-						if o.FailOpen {
-							continue
-						}
-						return nil, allowErr
-					}
-					if !allowed {
-						return nil, ErrLimitExceed
-					}
-				}
-			}
-			return handler(ctx, req)
-		}
+	options := append(append([]Option(nil), opts...), WithStore(store))
+	mw, err := NewFrequencyLimit(rls, options...)
+	if err != nil {
+		panic(err)
 	}
+	return mw
 }
 
 func matchCfg(cfg *LimitCfg, key string) bool {

@@ -326,3 +326,25 @@ func TestServer(t *testing.T) {
 	ctx2 := transport.ToContext(context.Background(), tr2)
 	run(ctx2, 260, 5000)
 }
+
+
+func TestRegressionRuleKeyCollision(t *testing.T) {
+	store := NewMemoryStore(time.Hour)
+	defer store.Close()
+	cfg := []*LimitCfg{{Kind: MatchKindAll, Freqs: []*Frequency{{Period: time.Hour, Limit: 1}}}}
+	a, _ := NewFrequencyLimit(cfg, WithStore(store), WithServiceName("a:b"), WithRuleIsolation("c"))
+	b, _ := NewFrequencyLimit(cfg, WithStore(store), WithServiceName("a"), WithRuleIsolation("b:c"))
+	next := func(context.Context, any) (any, error) { return nil, nil }
+	if _, err := a(next)(reviewRouteContext("/x"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b(next)(reviewRouteContext("/x"), nil); err != nil {
+		t.Fatalf("independent service/rule rejected: %v", err)
+	}
+}
+
+func reviewRouteContext(path string) context.Context {
+	tr := &httpx.Transport{}
+	tr.SetPath(path)
+	return transport.ToContext(context.Background(), tr)
+}

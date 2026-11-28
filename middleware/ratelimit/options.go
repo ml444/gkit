@@ -8,6 +8,8 @@ type Options struct {
 	Store Store
 	// ServiceName is used in distributed store keys: gkit:rl:{service}:{path}:{window}.
 	ServiceName string
+	// RuleIDs enables v2 isolated keys. IDs must be stable, nonempty and unique.
+	RuleIDs []string
 }
 
 // Option configures Options.
@@ -34,4 +36,10 @@ func applyOptions(opts []Option) Options {
 		fn(&o)
 	}
 	return o
+}
+
+// WithRuleIsolation enables isolated rule keys in a separate v2 namespace.
+// Supply one stable ID per LimitCfg in the same order; replicas must use matching IDs.
+func WithRuleIsolation(ids ...string) Option {
+	return func(o *Options) { o.RuleIDs = append([]string{}, ids...) }
 }
