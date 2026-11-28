@@ -56,37 +56,37 @@ func parseStructTagOptions(tagValues []string) (tagOptions, error) {
 	return opts, nil
 }
 
-func parseFieldTagWithFlag(fs *flag.FlagSet, field reflect.StructField, v reflect.Value, mValue *Value, useFlag *bool) error {
+func (c *Processor) parseFieldTagWithFlag(field reflect.StructField, v reflect.Value, mValue *Value) error {
+	fs := c.flagSet
 	tag := field.Tag
 	// Parse the tag of the field
 	ok, tagValues := GetTagValues(tag, "flag")
 	if ok {
-		*useFlag = true
+		c.useFlag = true
 		opts, err := parseStructTagOptions(tagValues)
 		if err != nil {
 			return err
 		}
-		name, defaultStr, usage := opts.name, opts.defaultStr, opts.usage
+		name, usage := opts.name, opts.usage
 		// name must have a value, because the upper-level logic
 		// will determine whether the name is empty or not.
 		if name == "" {
 			name = field.Name
 		}
 		mValue.nameInFlag = name
-		mValue.kind = originFlag
-		if reflect.ValueOf(mValue.value).IsZero() && defaultStr != "" {
-			val, err := str2Any(defaultStr, field.Type)
-			if err != nil {
-				return err
-			}
-			if val != nil {
-				mValue.value = val
-				if v.CanSet() {
-					v.Set(reflect.ValueOf(val))
-				}
-			}
+		mValue.flagDefault = opts.defaultStr
+		if c.boundFlags == nil {
+			c.boundFlags = make(map[string]bool)
 		}
-		if fs.Lookup(name) != nil {
+		if c.boundFlags[name] {
+			return nil
+		}
+		c.boundFlags[name] = true
+		if existing := fs.Lookup(name); existing != nil {
+			if bound, ok := existing.Value.(*reflectFlag); ok {
+				bound.value, bound.explicit = v, false
+				mValue.flagValue = bound
+			}
 			return nil
 		}
 		if v.CanAddr() {
@@ -97,48 +97,45 @@ func parseFieldTagWithFlag(fs *flag.FlagSet, field reflect.StructField, v reflec
 		if err != nil {
 			return err
 		}
+		mValue.flagValue = fs.Lookup(name).Value.(*reflectFlag)
 	}
 	return nil
 }
 
-func setFlag(fs *flag.FlagSet, name, usage string, defaultValue interface{}, t reflect.Type, ptr reflect.Value) error {
-	if t.Kind() == reflect.Ptr {
-		t = t.Elem()
-	}
+// reflectFlag preserves named types and writes into the same field as env loading.
+type reflectFlag struct {
+	value    reflect.Value
+	explicit bool
+}
 
-	// Convert various types through reflection and assertions
-	switch t.Kind() {
-	case reflect.Bool:
-		fs.BoolVar(ptr.Interface().(*bool), name, defaultValue.(bool), usage)
-	case reflect.String:
-		fs.StringVar(ptr.Interface().(*string), name, defaultValue.(string), usage)
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		switch t.Kind() {
-		case reflect.Int:
-			fs.IntVar(ptr.Interface().(*int), name, defaultValue.(int), usage)
-		case reflect.Int64:
-			fs.Int64Var(ptr.Interface().(*int64), name, defaultValue.(int64), usage)
-		default:
-			return fmt.Errorf("flag don't support this type[%s], this name of field: [%s]", t.Kind().String(), t.Name())
-		}
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		switch t.Kind() {
-		case reflect.Uint:
-			fs.UintVar(ptr.Interface().(*uint), name, defaultValue.(uint), usage)
-		case reflect.Uint64:
-			fs.Uint64Var(ptr.Interface().(*uint64), name, defaultValue.(uint64), usage)
-		default:
-			return fmt.Errorf("flag don't support this type[%s], skip it. FieldName: [%s]", t.Kind().String(), t.Name())
-		}
-	case reflect.Float32, reflect.Float64:
-		switch t.Kind() {
-		case reflect.Float64:
-			fs.Float64Var(ptr.Interface().(*float64), name, defaultValue.(float64), usage)
-		default:
-			return fmt.Errorf("flag don't support this type[%s], skip it. FieldName: [%s]", t.Kind().String(), t.Name())
-		}
-	default:
-		return fmt.Errorf("flag don't support this type[%s], skip it. FieldName: [%s]", t.Kind().String(), t.Name())
+func (f *reflectFlag) String() string {
+	if f == nil || !f.value.IsValid() {
+		return ""
 	}
+	return fmt.Sprint(f.value.Interface())
+}
+func (f *reflectFlag) Set(s string) error {
+	value, err := str2Any(s, f.value.Type())
+	if err != nil {
+		return err
+	}
+	f.value.Set(reflect.ValueOf(value))
+	f.explicit = true
 	return nil
+}
+func (f *reflectFlag) Get() any         { return f.value.Interface() }
+func (f *reflectFlag) IsBoolFlag() bool { return f.value.Kind() == reflect.Bool }
+func setFlag(fs *flag.FlagSet, name, usage string, _ interface{}, _ reflect.Type, ptr reflect.Value) error {
+	if ptr.Kind() != reflect.Ptr || ptr.IsNil() || !ptr.Elem().CanSet() {
+		return fmt.Errorf("flag %s: field is not writable", name)
+	}
+	v := ptr.Elem()
+	switch v.Kind() {
+	case reflect.Bool, reflect.String, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
+		fs.Var(&reflectFlag{value: v}, name, usage)
+		return nil
+	default:
+		return fmt.Errorf("flag %s: unsupported type %s", name, v.Type())
+	}
 }

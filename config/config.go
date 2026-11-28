@@ -22,11 +22,15 @@ const (
 )
 
 type Value struct {
-	kind       OriginKind
-	nameInFlag string
-	nameInEnv  string
-	nameInFile string
-	value      interface{}
+	kind        OriginKind
+	nameInFlag  string
+	nameInEnv   string
+	nameInFile  string
+	value       interface{}
+	field       reflect.Value
+	flagValue   *reflectFlag
+	flagDefault string
+	envDefault  string
 }
 
 func (v Value) Kind() OriginKind {
@@ -56,6 +60,7 @@ type Processor struct {
 	envKeyPrefix string
 	ignoreErr    bool
 	useFlag      bool
+	boundFlags   map[string]bool
 }
 
 // InitConfig passes in a structure pointer.
@@ -90,8 +95,8 @@ func InitConfig(v interface{}, opts ...OptionFunc) error {
 
 	// Get all fields in the structure (including nested fields) to build a map
 	val := reflect.ValueOf(v)
-	if val.Kind() != reflect.Ptr {
-		return  fmt.Errorf("required type is pointer, but %T", v)
+	if val.Kind() != reflect.Ptr || val.IsNil() || val.Elem().Kind() != reflect.Struct {
+		return fmt.Errorf("required type is pointer, but %T", v)
 	}
 	err = cfg.buildMap("", val)
 	if err != nil && !cfg.ignoreErr {
@@ -101,6 +106,44 @@ func InitConfig(v interface{}, opts ...OptionFunc) error {
 		parseArgs := filterArgsByDefinedFlags(cfg.flagSet, cfg.args)
 		if err = cfg.flagSet.Parse(parseArgs); err != nil && !cfg.ignoreErr {
 			return fmt.Errorf("parse flags error: %v", err)
+		}
+	}
+	return cfg.applyDefaults()
+}
+
+// applyDefaults runs after file, environment and explicit flag values are known.
+// Converting only the selected fallback keeps unused invalid defaults harmless.
+func (c *Processor) applyDefaults() error {
+	for key, value := range c.m {
+		if value.flagValue != nil && value.flagValue.explicit {
+			value.kind = originFlag
+			value.value = value.field.Interface()
+			continue
+		}
+		if value.kind == originEnv || !value.field.IsZero() {
+			continue
+		}
+		for _, fallback := range []struct {
+			text string
+			kind OriginKind
+		}{{value.flagDefault, originFlag}, {value.envDefault, originEnv}} {
+			if fallback.text == "" {
+				continue
+			}
+			parsed, err := str2Any(fallback.text, value.field.Type())
+			if err != nil {
+				if c.ignoreErr {
+					continue
+				}
+				return fmt.Errorf("field %s default: %w", key, err)
+			}
+			rv := reflect.ValueOf(parsed)
+			if rv.IsZero() {
+				continue
+			}
+			value.field.Set(rv)
+			value.value, value.kind = parsed, fallback.kind
+			break
 		}
 	}
 	return nil
@@ -136,6 +179,9 @@ func filterArgsByDefinedFlags(fs *flag.FlagSet, args []string) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--" {
+			break
+		}
 		if len(arg) == 0 || arg[0] != '-' {
 			continue
 		}
@@ -150,7 +196,8 @@ func filterArgsByDefinedFlags(fs *flag.FlagSet, args []string) []string {
 			continue
 		}
 		out = append(out, arg)
-		if indexByte(arg, '=') < 0 && i+1 < len(args) && len(args[i+1]) > 0 && args[i+1][0] != '-' {
+		boolFlag, isBool := fs.Lookup(name).Value.(interface{ IsBoolFlag() bool })
+		if indexByte(arg, '=') < 0 && i+1 < len(args) && !(isBool && boolFlag.IsBoolFlag()) {
 			out = append(out, args[i+1])
 			i++
 		}
@@ -246,7 +293,7 @@ func (c *Processor) buildMap(key string, v reflect.Value) (err error) {
 			if s, ok := value.(string); ok && s != "" {
 				value = ReplaceEnvVariables(s)
 				if vv.CanSet() {
-					vv.Set(reflect.ValueOf(value))
+					vv.SetString(value.(string))
 				}
 			}
 			// []string
@@ -258,12 +305,12 @@ func (c *Processor) buildMap(key string, v reflect.Value) (err error) {
 						continue
 					}
 					if vv.CanSet() {
-						elem.Set(reflect.ValueOf(ReplaceEnvVariables(orig)))
+						elem.SetString(ReplaceEnvVariables(orig))
 					}
 				}
 			}
-			mValue := Value{value: value}
-			if err = parseFieldTagWithFlag(c.flagSet, rtField, vv, &mValue, &c.useFlag); err != nil && !c.ignoreErr {
+			mValue := Value{value: value, field: vv}
+			if err = c.parseFieldTagWithFlag(rtField, vv, &mValue); err != nil && !c.ignoreErr {
 				return err
 			}
 			if err = parseFieldTagWithEnv(rtField, vv, &mValue, k, c.envKeyPrefix); err != nil && !c.ignoreErr {

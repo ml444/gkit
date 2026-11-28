@@ -1,10 +1,14 @@
 package config
 
 import (
+	"encoding/json"
+	"errors"
 	"flag"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 type testConfig struct {
@@ -199,17 +203,16 @@ func TestWalk(t *testing.T) {
 }
 
 type Inner struct {
-    Name *string
-    Age  *int
+	Name *string
+	Age  *int
 }
 
 type TestStruct struct {
-    Field1 string
-    Field2 *string
-    Slice  []string
-    Inner  *Inner
+	Field1 string
+	Field2 *string
+	Slice  []string
+	Inner  *Inner
 }
-
 
 func strptr(s string) *string { return &s }
 func intptr(i int) *int       { return &i }
@@ -410,6 +413,9 @@ func TestInitConfig_EnvShorthandName(t *testing.T) {
 
 func TestInitConfig_EnvShorthandNameDefault(t *testing.T) {
 	t.Setenv("TOKEN", "")
+	if err := os.Unsetenv("TOKEN"); err != nil {
+		t.Fatal(err)
+	}
 	cfg := &envShorthandConfig{}
 	if err := InitConfig(cfg); err != nil {
 		t.Fatalf("InitConfig failed: %v", err)
@@ -493,5 +499,275 @@ func TestParseStructTagOptions(t *testing.T) {
 				t.Fatalf("parseStructTagOptions() = %+v, want %+v", got, tt.want)
 			}
 		})
+	}
+}
+func TestTypedConfigAndNegativeFlags(t *testing.T) {
+	type count int32
+	type cfg struct {
+		Timeout *time.Duration  `env:"GKIT_TEST_DURATION;default=2s" flag:"timeout"`
+		Count   count           `env:"GKIT_TEST_COUNT;default=7" flag:"count"`
+		Name    *string         `env:"GKIT_TEST_NAME;default=default"`
+		Values  map[string]*int `env:"GKIT_TEST_VALUES;default=x:12"`
+	}
+	t.Setenv("GKIT_TEST_NAME", "environment")
+	c := cfg{}
+	if err := InitConfig(&c, WithArgs([]string{"--timeout", "-3s", "--count", "-4"}), WithFlagSet(flag.NewFlagSet("test", flag.ContinueOnError))); err != nil {
+		t.Fatal(err)
+	}
+	if *c.Timeout != -3*time.Second || c.Count != -4 || *c.Name != "environment" || *c.Values["x"] != 12 {
+		t.Fatalf("unexpected config: %+v", c)
+	}
+	if err := InitConfig(&cfg{}, WithArgs([]string{"--count", "99999999999"})); err == nil {
+		t.Fatal("overflow must fail")
+	}
+}
+
+type reviewJSONLoader struct{}
+
+func (reviewJSONLoader) Unmarshal(b []byte, v interface{}) error { return json.Unmarshal(b, v) }
+
+func TestRegressionFileZeroPriority(t *testing.T) {
+	t.Setenv("GKIT_REVIEW_FILE_ZERO", "")
+	os.Unsetenv("GKIT_REVIEW_FILE_ZERO")
+	var c struct {
+		Debug bool `json:"debug" env:"GKIT_REVIEW_FILE_ZERO;default=true"`
+	}
+	p := filepath.Join(t.TempDir(), "c.json")
+	os.WriteFile(p, []byte(`{"debug":false}`), 0600)
+	if err := InitConfig(&c, WithArgs(nil), WithFilePath(p), WithFileLoader(reviewJSONLoader{})); err != nil {
+		t.Fatal(err)
+	}
+	if c.Debug {
+		t.Fatal("file debug=false overwritten by tag default=true")
+	}
+}
+
+func TestFileDefaultsEnvAndFlagsPriority(t *testing.T) {
+	t.Setenv("GKIT_PRIORITY_VALUE", "")
+	os.Unsetenv("GKIT_PRIORITY_VALUE")
+	type config struct {
+		Value  int    `json:"value" env:"GKIT_PRIORITY_VALUE;default=7" flag:"value;default=9"`
+		Name   string `json:"name" env:"GKIT_PRIORITY_NAME;default=default"`
+		Items  []int  `json:"items" env:"GKIT_PRIORITY_ITEMS;default=1,2"`
+		Nested *struct {
+			Value int `json:"value" flag:"nested;default=8"`
+		} `json:"nested"`
+	}
+	for _, name := range []string{"GKIT_PRIORITY_NAME", "GKIT_PRIORITY_ITEMS"} {
+		t.Setenv(name, "")
+		os.Unsetenv(name)
+	}
+	p := filepath.Join(t.TempDir(), "c.json")
+	if err := os.WriteFile(p, []byte(`{"value":0,"name":"","items":[],"nested":{"value":0}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	load := func(args ...string) config {
+		t.Helper()
+		var c config
+		if err := InitConfig(&c, WithArgs(args), WithFilePath(p), WithFileLoader(reviewJSONLoader{})); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := load()
+	if c.Value != 0 || c.Name != "" || len(c.Items) != 0 || c.Nested == nil || c.Nested.Value != 0 {
+		t.Fatalf("file zeros lost: %+v", c)
+	}
+	t.Setenv("GKIT_PRIORITY_VALUE", "3")
+	if c = load(); c.Value != 3 {
+		t.Fatal(c.Value)
+	}
+	if c = load("--value=0", "--nested=-2"); c.Value != 0 || c.Nested.Value != -2 {
+		t.Fatalf("flags did not win: %+v", c)
+	}
+	var defaults config
+	os.Unsetenv("GKIT_PRIORITY_VALUE")
+	if err := InitConfig(&defaults, WithArgs(nil)); err != nil {
+		t.Fatal(err)
+	}
+	if defaults.Value != 9 || defaults.Name != "default" || len(defaults.Items) != 2 {
+		t.Fatalf("defaults lost: %+v", defaults)
+	}
+}
+
+func defaultsFile(t *testing.T, contents string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestFileMapExcludesTagDefaults(t *testing.T) {
+	t.Setenv("GKIT_MAP_DEFAULTS", "")
+	if err := os.Unsetenv("GKIT_MAP_DEFAULTS"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		file    string
+		initial map[string]int
+		want    map[string]int
+	}{
+		{"provided", `{"values":{"a":9}}`, nil, map[string]int{"a": 9}},
+		{"empty", `{"values":{}}`, nil, map[string]int{}},
+		{"missing", `{}`, nil, map[string]int{"a": 1, "b": 2}},
+		{"native merge with initial values", `{"values":{"a":9}}`, map[string]int{"old": 7}, map[string]int{"old": 7, "a": 9}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg struct {
+				Values map[string]int `json:"values" env:"GKIT_MAP_DEFAULTS;default=a:1,b:2"`
+			}
+			cfg.Values = tc.initial
+			if err := InitConfig(&cfg, WithArgs(nil), WithFilePath(defaultsFile(t, tc.file)), WithFileLoader(reviewJSONLoader{})); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(cfg.Values, tc.want) {
+				t.Fatalf("got %v, want %v", cfg.Values, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnusedDefaultsDoNotFail(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		file string
+		args []string
+		env  string
+		set  bool
+		want int
+	}{
+		{name: "file", file: `{"value":8}`, want: 8},
+		{name: "environment", env: "8", set: true, want: 8},
+		{name: "environment zero", env: "0", set: true},
+		{name: "explicit flag", args: []string{"--value=8"}, want: 8},
+		{name: "explicit flag zero", args: []string{"--value=0"}},
+		{name: "flag over environment", args: []string{"--value=0"}, env: "8", set: true},
+		{name: "flag over file", file: `{"value":8}`, args: []string{"--value=0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GKIT_UNUSED_DEFAULTS", tc.env)
+			if !tc.set {
+				if err := os.Unsetenv("GKIT_UNUSED_DEFAULTS"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var cfg struct {
+				Value int `json:"value" flag:"value;default=bad" env:"GKIT_UNUSED_DEFAULTS;default=also-bad"`
+			}
+			opts := []OptionFunc{WithArgs(tc.args)}
+			if tc.file != "" {
+				opts = append(opts, WithFilePath(defaultsFile(t, tc.file)), WithFileLoader(reviewJSONLoader{}))
+			}
+			if err := InitConfig(&cfg, opts...); err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Value != tc.want {
+				t.Fatalf("got %d, want %d", cfg.Value, tc.want)
+			}
+		})
+	}
+}
+
+func TestDefaultSelection(t *testing.T) {
+	t.Setenv("GKIT_NEEDED_DEFAULTS", "")
+	if err := os.Unsetenv("GKIT_NEEDED_DEFAULTS"); err != nil {
+		t.Fatal(err)
+	}
+	var flagFirst struct {
+		Value int `flag:"value;default=9" env:"GKIT_NEEDED_DEFAULTS;default=bad"`
+	}
+	if err := InitConfig(&flagFirst, WithArgs(nil)); err != nil || flagFirst.Value != 9 {
+		t.Fatalf("flag default: %+v, %v", flagFirst, err)
+	}
+	var zeroFlag struct {
+		Value int `flag:"value;default=0" env:"GKIT_NEEDED_DEFAULTS;default=7"`
+	}
+	if err := InitConfig(&zeroFlag, WithArgs(nil)); err != nil || zeroFlag.Value != 7 {
+		t.Fatalf("env default after zero flag default: %+v, %v", zeroFlag, err)
+	}
+	var needed struct {
+		Value int `flag:"value;default=bad"`
+	}
+	if err := InitConfig(&needed, WithArgs(nil)); err == nil {
+		t.Fatal("invalid default must fail when it is actually needed")
+	}
+	var ignored struct {
+		Value int `flag:"value;default=bad" env:"GKIT_NEEDED_DEFAULTS;default=7"`
+	}
+	if err := InitConfig(&ignored, WithArgs(nil), WithIgnoreError(true)); err != nil || ignored.Value != 7 {
+		t.Fatalf("ignored invalid flag default: %+v, %v", ignored, err)
+	}
+	var badFile struct {
+		Value int `json:"value" flag:"value;default=bad"`
+	}
+	if err := InitConfig(&badFile, WithArgs([]string{"--value=8"}), WithFilePath(defaultsFile(t, `{"value":"invalid"}`)), WithFileLoader(reviewJSONLoader{})); err == nil {
+		t.Fatal("file decoding errors must still fail")
+	}
+}
+
+type overwritingDefaultsLoader struct {
+	target any
+	calls  int
+}
+
+func (l *overwritingDefaultsLoader) Unmarshal(data []byte, out any) error {
+	l.calls++
+	if out != l.target {
+		return errors.New("loader did not receive the original target")
+	}
+	reflect.ValueOf(out).Elem().SetZero()
+	return json.Unmarshal(data, out)
+}
+
+func TestDefaultSelectionWithSharedFlagSet(t *testing.T) {
+	type config struct {
+		Value int `flag:"value;default=9"`
+	}
+	fs := flag.NewFlagSet("defaults", flag.ContinueOnError)
+	first, second, third := config{}, config{}, config{}
+	if err := InitConfig(&first, WithFlagSet(fs), WithArgs([]string{"--value=8"})); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitConfig(&second, WithFlagSet(fs), WithArgs(nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitConfig(&third, WithFlagSet(fs), WithArgs([]string{"--value=0"})); err != nil {
+		t.Fatal(err)
+	}
+	if first.Value != 8 || second.Value != 9 || third.Value != 0 {
+		t.Fatalf("stale flag binding or explicit marker: %+v %+v %+v", first, second, third)
+	}
+	var duplicate struct {
+		First  int `flag:"value;default=1"`
+		Second int `flag:"value;default=2"`
+	}
+	if err := InitConfig(&duplicate, WithArgs([]string{"--value=0"})); err != nil {
+		t.Fatal(err)
+	}
+	if duplicate.First != 0 || duplicate.Second != 2 {
+		t.Fatalf("first flag binding must win: %+v", duplicate)
+	}
+}
+
+func TestDefaultsAllowLoaderToOverwriteOriginalTarget(t *testing.T) {
+	t.Setenv("GKIT_LOADER_DEFAULTS", "")
+	if err := os.Unsetenv("GKIT_LOADER_DEFAULTS"); err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Name   string
+		Values map[string]int `json:"values" env:"GKIT_LOADER_DEFAULTS;default=a:1,b:2"`
+		Nested *struct {
+			Value int `json:"value" flag:"value;default=bad"`
+		} `json:"nested"`
+	}
+	cfg.Name = "initial"
+	loader := &overwritingDefaultsLoader{target: &cfg}
+	err := InitConfig(&cfg, WithArgs([]string{"--value=7"}), WithFilePath(defaultsFile(t, `{"values":{"a":9},"nested":{"value":8}}`)), WithFileLoader(loader))
+	if err != nil || loader.calls != 1 || cfg.Name != "" || !reflect.DeepEqual(cfg.Values, map[string]int{"a": 9}) || cfg.Nested == nil || cfg.Nested.Value != 7 {
+		t.Fatalf("loader overwrite or flag binding changed: %+v, calls=%d, %v", cfg, loader.calls, err)
 	}
 }

@@ -40,9 +40,9 @@ func loadEnv(m map[string]*Value, ignoreErr bool, prefix string) error {
 func parseFieldTagWithEnv(field reflect.StructField, v reflect.Value, mValue *Value, key, prefix string) error {
 	tag := field.Tag
 	// Parse the tag of the field
-	ok, tagValues := GetTagValues(tag, "env")
+	hasTag, tagValues := GetTagValues(tag, "env")
 	name, defaultStr := "", ""
-	if ok {
+	if hasTag {
 		opts, err := parseStructTagOptions(tagValues)
 		if err != nil {
 			return err
@@ -55,15 +55,12 @@ func parseFieldTagWithEnv(field reflect.StructField, v reflect.Value, mValue *Va
 	if name == "" {
 		return nil
 	}
+	mValue.nameInEnv = name
+	mValue.envDefault = defaultStr
 	var val interface{}
 	var err error
 	if strValue, ok := os.LookupEnv(name); ok {
-		val, err = str2Any(strValue, field.Type)
-		if err != nil {
-			return err
-		}
-	} else if ok && reflect.ValueOf(mValue.value).IsZero() && defaultStr != "" {
-		val, err = str2Any(defaultStr, field.Type)
+		val, err = str2Any(strValue, v.Type())
 		if err != nil {
 			return err
 		}
@@ -78,6 +75,5 @@ func parseFieldTagWithEnv(field reflect.StructField, v reflect.Value, mValue *Va
 		}
 		mValue.kind = originEnv
 	}
-	mValue.nameInEnv = name
 	return nil
 }
