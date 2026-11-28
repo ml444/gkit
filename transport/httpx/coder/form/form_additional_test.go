@@ -39,7 +39,7 @@ func TestCoderFormPlainStruct(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	if out != (query{Name: "neo", Age: 7}) {
-		t.Fatalf("out = %#v", out)
+		t.Fatalf("out = %#v", &out)
 	}
 	if got := c.Name(); got != Name {
 		t.Fatalf("name = %q", got)
@@ -54,7 +54,7 @@ func TestCoderFormPlainStruct(t *testing.T) {
 	}
 	var protoOut errorx.ErrorInfo
 	if err := c.Unmarshal(protoData, &protoOut); err != nil || protoOut.Status != 400 {
-		t.Fatalf("proto unmarshal = %#v %v", protoOut, err)
+		t.Fatalf("proto unmarshal = %#v %v", &protoOut, err)
 	}
 }
 
@@ -77,12 +77,12 @@ func TestEncodeDecodeProtoValues(t *testing.T) {
 		t.Fatalf("decode: %v", err)
 	}
 	if out.Status != 400 || out.Code != 1001 || out.Message != "bad" || out.Metadata["trace"] != "abc" {
-		t.Fatalf("out = %#v", out)
+		t.Fatalf("out = %#v", &out)
 	}
 }
 
 func TestDecodePrimitiveProtoFields(t *testing.T) {
-	var out pagination.Pagination
+	var out pagination.PaginationResult
 	err := DecodeValues(&out, url.Values{
 		"page":      {"3"},
 		"size":      {"20"},
@@ -93,7 +93,7 @@ func TestDecodePrimitiveProtoFields(t *testing.T) {
 		t.Fatalf("decode: %v", err)
 	}
 	if out.Page != 3 || out.Size != 20 || out.Total != 99 || !out.SkipCount {
-		t.Fatalf("out = %#v", out)
+		t.Fatalf("out = %#v", &out)
 	}
 }
 
@@ -185,7 +185,7 @@ func TestEncodeMessageWellKnownTypes(t *testing.T) {
 }
 
 func TestEncodeFieldBranches(t *testing.T) {
-	p := (&pagination.Pagination{Page: 3, Total: -7, SkipCount: true}).ProtoReflect()
+	p := (&pagination.PaginationResult{Page: 3, Total: -7, SkipCount: true}).ProtoReflect()
 	fields := p.Descriptor().Fields()
 	for _, name := range []protoreflect.Name{"page", "total", "skip_count"} {
 		fd := fields.ByName(name)
@@ -351,7 +351,7 @@ func TestEncodeValuesAndFieldMask(t *testing.T) {
 }
 
 func TestFormErrorPathsAndCaseHelpers(t *testing.T) {
-	if err := populateFieldValues((&pagination.Pagination{}).ProtoReflect(), nil, []string{"1"}); err == nil {
+	if err := populateFieldValues((&pagination.PaginationResult{}).ProtoReflect(), nil, []string{"1"}); err == nil {
 		t.Fatal("expected empty field path error")
 	}
 	if _, _, err := parseURLQueryMapKey("bad"); err == nil {
@@ -366,10 +366,10 @@ func TestFormErrorPathsAndCaseHelpers(t *testing.T) {
 	if got := jsonSnakeCase("fooBarBaz"); got != "foo_bar_baz" {
 		t.Fatalf("snake = %q", got)
 	}
-	if err := DecodeValues(&pagination.Pagination{}, url.Values{"page": {}}); err == nil {
+	if err := DecodeValues(&pagination.PaginationResult{}, url.Values{"page": {}}); err == nil {
 		t.Fatal("expected empty value error")
 	}
-	if err := DecodeValues(&pagination.Pagination{}, url.Values{"page": {"bad"}}); err == nil {
+	if err := DecodeValues(&pagination.PaginationResult{}, url.Values{"page": {"bad"}}); err == nil {
 		t.Fatal("expected parse error")
 	}
 	if err := DecodeValues(&errorx.ErrorInfo{}, url.Values{"metadata[trace]": {"ok"}}); err != nil {

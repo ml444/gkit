@@ -46,14 +46,16 @@ type IRouterCoder interface {
 }
 
 type routerCoder struct {
-	profile   *codecProfile
-	jsonMode  JSONMode
-	bindVars  RequestDecoder
-	bindQuery RequestDecoder
-	bindForm  RequestDecoder
-	bindBody  RequestDecoder
-	respEnc   ResponseEncoder
-	errEnc    ErrorEncoder
+	profile           *codecProfile
+	negotiation       NegotiationMode
+	strictContentType bool
+	jsonMode          JSONMode
+	bindVars          RequestDecoder
+	bindQuery         RequestDecoder
+	bindForm          RequestDecoder
+	bindBody          RequestDecoder
+	respEnc           ResponseEncoder
+	errEnc            ErrorEncoder
 }
 
 func newRouterCoder() *routerCoder {
@@ -85,7 +87,10 @@ func newRouterCoderWithProfile(profile *codecProfile) *routerCoder {
 		return nil
 	}
 	c.bindBody = func(r *http.Request, v interface{}) error {
-		codec, _ := getCoderForRequestWithLookup(r, "Content-Type", c.profile.get)
+		codec, err := c.requestCodec(r)
+		if err != nil {
+			return err
+		}
 		data, err := readRequestBody(r.Body, r.ContentLength)
 
 		// reset body.
@@ -100,6 +105,9 @@ func newRouterCoderWithProfile(profile *codecProfile) *routerCoder {
 		}
 		if len(data) == 0 {
 			return nil
+		}
+		if c.strictContentType && r.Header.Get("Content-Type") == "" {
+			return errorx.CreateError(415, errorx.ErrCodeInvalidReqSys, "Content-Type required for nonempty body")
 		}
 		if err = codec.Unmarshal(data, v); err != nil {
 			return errorx.BadRequest(fmt.Sprintf("body unmarshal %s", err.Error()))
@@ -116,12 +124,15 @@ func newRouterCoderWithProfile(profile *codecProfile) *routerCoder {
 			http.Redirect(w, r, redirectUrl, code)
 			return nil
 		}
-		codec, _ := getCoderForRequestWithLookup(r, "Accept", c.profile.get)
+		codec, media, err := c.responseCodec(r, w.Header())
+		if err != nil {
+			return err
+		}
 		data, err := codec.Marshal(v)
 		if err != nil {
 			return err
 		}
-		w.Header().Set("Content-Type", joinContentType(codec.Name()))
+		w.Header().Set("Content-Type", media)
 		w.WriteHeader(status)
 		n, err := w.Write(data)
 		if err == nil && n != len(data) {
@@ -135,13 +146,17 @@ func newRouterCoderWithProfile(profile *codecProfile) *routerCoder {
 	c.errEnc = func(w http.ResponseWriter, r *http.Request, err error) {
 		ex := errorx.FromError(err)
 		ex.ConvertMsgByLang(getAcceptLanguage(r)...)
-		codec, _ := getCoderForRequestWithLookup(r, "Accept", c.profile.get)
+		codec, media, selectErr := c.responseCodec(r, w.Header())
+		if selectErr != nil {
+			w.WriteHeader(errorx.Status(selectErr))
+			return
+		}
 		body, err := codec.Marshal(ex)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		w.Header().Set("Content-Type", joinContentType(codec.Name()))
+		w.Header().Set("Content-Type", media)
 		w.WriteHeader(int(ex.Status))
 		_, _ = w.Write(body)
 	}

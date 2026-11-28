@@ -3,8 +3,10 @@ package httpx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"mime"
 	"net/http"
 
 	"github.com/ml444/gkit/errorx"
@@ -24,8 +26,9 @@ func (*ResponseTooLargeError) Unwrap() error {
 }
 
 type responseDecodeConfig struct {
-	limit   int64
-	profile *codecProfile
+	limit             int64
+	profile           *codecProfile
+	strictContentType bool
 }
 
 type ResponseDecoderOption func(*responseDecodeConfig) error
@@ -43,8 +46,20 @@ func NewResponseDecoder(opts ...ResponseDecoderOption) (DecodeResponseFunc, erro
 		}
 	}
 	return func(_ context.Context, r *http.Response, out interface{}) error {
-		return decodeResponse(r, out, c.limit, func(media string) coder.ICoder {
-			return c.profile.get(contentSubtype(media))
+		skip := r.StatusCode < 400 && (out == nil || r.StatusCode == 204 || r.StatusCode == 205 || (r.Request != nil && r.Request.Method == http.MethodHead))
+		if c.strictContentType && !skip {
+			values := r.Header.Values("Content-Type")
+			media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			_, ok := c.profile.mediaCodec(media, params)
+			if len(values) != 1 || err != nil || !ok {
+				return &ResponseContentTypeError{StatusCode: r.StatusCode, ContentType: r.Header.Get("Content-Type")}
+			}
+		}
+		return decodeResponse(r, out, c.limit, func(value string) coder.ICoder {
+			if codec, _, ok := c.profile.lookupMedia(value); ok {
+				return codec
+			}
+			return c.profile.get(contentSubtype(value))
 		})
 	}, nil
 }
@@ -68,6 +83,11 @@ func WithDecodeJSONCoder(codec coder.ICoder) ResponseDecoderOption {
 			return errors.New("httpx: JSON codec must be non-nil and named json")
 		}
 		c.profile.codecs["json"] = codec
+		for i := range c.profile.media {
+			if c.profile.media[i].media == "application/json" {
+				c.profile.media[i].codec = codec
+			}
+		}
 		return nil
 	}
 }
@@ -86,4 +106,21 @@ func readResponseBytes(r *http.Response, limit int64) ([]byte, error) {
 		return nil, &ResponseTooLargeError{Limit: limit, StatusCode: r.StatusCode}
 	}
 	return data, err
+}
+
+// ResponseContentTypeError preserves the remote status when strict decoding rejects a representation.
+type ResponseContentTypeError struct {
+	StatusCode  int
+	ContentType string
+}
+
+func (e *ResponseContentTypeError) Error() string {
+	return fmt.Sprintf("httpx: unsupported response Content-Type %q (status %d)", e.ContentType, e.StatusCode)
+}
+func (e *ResponseContentTypeError) Unwrap() error { return errorx.CreateError(502, 50202, e.Error()) }
+func WithDecodeStrictContentType(enabled bool) ResponseDecoderOption {
+	return func(c *responseDecodeConfig) error { c.strictContentType = enabled; return nil }
+}
+func WithDecodeMediaType(media string, codec coder.ICoder) ResponseDecoderOption {
+	return func(c *responseDecodeConfig) error { return registerMedia(c.profile, media, codec) }
 }

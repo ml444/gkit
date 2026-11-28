@@ -8,6 +8,8 @@ import "google.golang.org/protobuf/encoding/protojson"
 type Options struct {
 	Marshal   protojson.MarshalOptions
 	Unmarshal protojson.UnmarshalOptions
+	// DisallowUnknownFields rejects unknown ordinary struct and Protobuf fields.
+	DisallowUnknownFields bool
 }
 
 // DefaultOptions copies the legacy global options. Call during initialization;
@@ -34,7 +36,7 @@ func (c *ConfiguredCoder) Marshal(v interface{}) ([]byte, error) {
 }
 
 func (c *ConfiguredCoder) Unmarshal(data []byte, v interface{}) error {
-	return unmarshal(data, v, c.opts.Unmarshal)
+	return unmarshal(data, v, c.opts.Unmarshal, c.opts.DisallowUnknownFields)
 }
 
 func (*ConfiguredCoder) Name() string { return Name }

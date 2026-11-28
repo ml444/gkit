@@ -122,6 +122,11 @@ func WithJSONCoder(codec coder.ICoder) RouterCoderOption {
 			return errors.New("httpx: JSON codec must be non-nil and named json")
 		}
 		c.profile.codecs["json"] = codec
+		for i := range c.profile.media {
+			if c.profile.media[i].media == "application/json" {
+				c.profile.media[i].codec = codec
+			}
+		}
 		return nil
 	}
 }

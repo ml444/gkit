@@ -1,7 +1,10 @@
 package json
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"reflect"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -50,10 +53,32 @@ func (Coder) Unmarshal(data []byte, v interface{}) error {
 	return unmarshal(data, v, UnmarshalOptions)
 }
 
-func unmarshal(data []byte, v interface{}, opts protojson.UnmarshalOptions) error {
+func unmarshal(data []byte, v interface{}, opts protojson.UnmarshalOptions, strict ...bool) error {
+	rejectUnknown := len(strict) > 0 && strict[0]
+	if rejectUnknown {
+		opts.DiscardUnknown = false
+	}
+	ordinary := func(target any) error {
+		if !rejectUnknown {
+			return json.Unmarshal(data, target)
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(target); err != nil {
+			return err
+		}
+		var extra any
+		if err := decoder.Decode(&extra); err != io.EOF {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("json: multiple JSON values")
+		}
+		return nil
+	}
 	rv := reflect.ValueOf(v)
 	if !rv.IsValid() || (rv.Kind() == reflect.Ptr && rv.IsNil()) {
-		return json.Unmarshal(data, v)
+		return ordinary(v)
 	}
 	switch m := v.(type) {
 	case json.Unmarshaler:
@@ -62,7 +87,7 @@ func unmarshal(data []byte, v interface{}, opts protojson.UnmarshalOptions) erro
 		return opts.Unmarshal(data, m)
 	default:
 		if rv.Kind() != reflect.Ptr {
-			return json.Unmarshal(data, v)
+			return ordinary(v)
 		}
 		for rv := rv; rv.Kind() == reflect.Ptr; {
 			if rv.IsNil() {
@@ -73,7 +98,7 @@ func unmarshal(data []byte, v interface{}, opts protojson.UnmarshalOptions) erro
 		if m, ok := reflect.Indirect(rv).Interface().(proto.Message); ok {
 			return opts.Unmarshal(data, m)
 		}
-		return json.Unmarshal(data, m)
+		return ordinary(m)
 	}
 }
 

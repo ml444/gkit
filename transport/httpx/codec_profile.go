@@ -9,6 +9,7 @@ import (
 // A nil profile keeps the legacy dynamic registry lookup behavior.
 type codecProfile struct {
 	codecs map[string]coder.ICoder
+	media  []mediaBinding
 }
 
 func defaultCodecProfile() *codecProfile {
@@ -18,7 +19,7 @@ func defaultCodecProfile() *codecProfile {
 		// Copying the registry alone would retain the legacy global JSON options.
 		codecs[jsoncodec.Name] = jsoncodec.NewCoder(jsoncodec.DefaultOptions())
 	}
-	return &codecProfile{codecs: codecs}
+	return &codecProfile{codecs: codecs, media: defaultMediaBindings()}
 }
 
 func (p *codecProfile) get(name string) coder.ICoder {
