@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 
 	jmo "github.com/jmoiron/sqlx"
@@ -78,6 +79,9 @@ func (d *Driver) WithContext(ctx context.Context) dbx.Driver {
 }
 
 func (d *Driver) execContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	if ctx == nil {
+		ctx = d.context()
+	}
 	if d.tx != nil {
 		return d.tx.ExecContext(ctx, d.tx.Rebind(q), args...)
 	}
@@ -85,6 +89,9 @@ func (d *Driver) execContext(ctx context.Context, q string, args ...any) (sql.Re
 }
 
 func (d *Driver) selectContext(ctx context.Context, dest any, q string, args ...any) error {
+	if ctx == nil {
+		ctx = d.context()
+	}
 	if d.tx != nil {
 		return d.tx.SelectContext(ctx, dest, q, args...)
 	}
@@ -92,6 +99,9 @@ func (d *Driver) selectContext(ctx context.Context, dest any, q string, args ...
 }
 
 func (d *Driver) getContext(ctx context.Context, dest any, q string, args ...any) error {
+	if ctx == nil {
+		ctx = d.context()
+	}
 	if d.tx != nil {
 		return d.tx.GetContext(ctx, dest, q, args...)
 	}
@@ -106,6 +116,10 @@ func (d *Driver) context() context.Context {
 }
 
 func (d *Driver) Find(ctx context.Context, b *dbx.QueryBuilder, dest any) error {
+	if err := d.validateBuilder(b, false); err != nil {
+		return err
+	}
+	b = withDestinationModel(b, dest)
 	q, args, err := compileSelect(b)
 	if err != nil {
 		return err
@@ -114,6 +128,10 @@ func (d *Driver) Find(ctx context.Context, b *dbx.QueryBuilder, dest any) error 
 }
 
 func (d *Driver) First(ctx context.Context, b *dbx.QueryBuilder, dest any) error {
+	if err := d.validateBuilder(b, false); err != nil {
+		return err
+	}
+	b = withDestinationModel(b, dest)
 	nb := b.Clone()
 	nb.Limit = 1
 	q, args, err := compileSelect(nb)
@@ -124,16 +142,25 @@ func (d *Driver) First(ctx context.Context, b *dbx.QueryBuilder, dest any) error
 }
 
 func (d *Driver) Count(ctx context.Context, b *dbx.QueryBuilder) (int64, error) {
+	if err := d.validateBuilder(b, false); err != nil {
+		return 0, err
+	}
 	q, args, err := compileCount(b)
 	if err != nil {
 		return 0, err
 	}
 	var total int64
 	err = d.getContext(ctx, &total, q, args...)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
 	return total, err
 }
 
 func (d *Driver) Create(ctx context.Context, b *dbx.QueryBuilder, v any) (int64, error) {
+	if err := d.validateBuilder(b, true); err != nil {
+		return 0, err
+	}
 	q, args, err := compileInsert(b, v)
 	if err != nil {
 		return 0, err
@@ -149,14 +176,66 @@ func (d *Driver) Create(ctx context.Context, b *dbx.QueryBuilder, v any) (int64,
 	return n, nil
 }
 
+// CreateInBatches executes multi-row INSERTs without creating an implicit transaction.
+// On error, RowsAffected includes completed chunks. Wrap in Transaction for atomicity.
 func (d *Driver) CreateInBatches(ctx context.Context, b *dbx.QueryBuilder, values any, batchSize int) (int64, error) {
+	if err := d.validateBuilder(b, true); err != nil {
+		return 0, err
+	}
+	if batchSize <= 0 {
+		return 0, fmt.Errorf("sqlx: batch size must be positive")
+	}
 	v := reflect.ValueOf(values)
-	for v.Kind() == reflect.Ptr {
+	for v.IsValid() && v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			return 0, fmt.Errorf("sqlx: nil batch")
+		}
 		v = v.Elem()
 	}
+	if !v.IsValid() || (v.Kind() != reflect.Slice && v.Kind() != reflect.Array) {
+		return 0, fmt.Errorf("sqlx: batch must be a slice or array")
+	}
+	if v.Len() == 0 {
+		return 0, nil
+	}
+	table := tableName(b)
+	if table == "" {
+		return 0, fmt.Errorf("sqlx: missing table")
+	}
+	cols, _, err := writeColumns(b, v.Index(0).Interface())
+	if err != nil {
+		return 0, err
+	}
+	limit, err := batchParameterLimit(d.db.DriverName())
+	if err != nil {
+		return 0, err
+	}
+	size := min(batchSize, limit/len(cols))
+	if size < 1 {
+		return 0, fmt.Errorf("%w: too many columns for one INSERT", dbx.ErrUnsupportedFeature)
+	}
+	prefix := "INSERT INTO " + table + " (" + strings.Join(cols, ",") + ") VALUES "
+	row := "(" + strings.TrimSuffix(strings.Repeat("?,", len(cols)), ",") + ")"
 	var total int64
-	for i := 0; i < v.Len(); i++ {
-		n, err := d.Create(ctx, b, v.Index(i).Interface())
+	for start := 0; start < v.Len(); start += size {
+		end := min(start+size, v.Len())
+		args := make([]any, 0, (end-start)*len(cols))
+		for i := start; i < end; i++ {
+			columns, values, err := writeColumns(b, v.Index(i).Interface())
+			if err != nil {
+				return total, err
+			}
+			if !equalColumns(cols, columns) {
+				return total, fmt.Errorf("sqlx: inconsistent columns at batch row %d", i)
+			}
+			args = append(args, values...)
+		}
+		query := prefix + strings.TrimSuffix(strings.Repeat(row+",", end-start), ",")
+		result, err := d.execContext(ctx, query, args...)
+		if err != nil {
+			return total, err
+		}
+		n, err := result.RowsAffected()
 		total += n
 		if err != nil {
 			return total, err
@@ -164,8 +243,32 @@ func (d *Driver) CreateInBatches(ctx context.Context, b *dbx.QueryBuilder, value
 	}
 	return total, nil
 }
+func equalColumns(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+func batchParameterLimit(dialect string) (int, error) {
+	switch strings.ToLower(dialect) {
+	case "sqlite", "sqlite3":
+		return 999, nil
+	case "mysql", "postgres", "postgresql", "pgx":
+		return 65535, nil
+	default:
+		return 0, fmt.Errorf("%w: SQLX batch dialect %q", dbx.ErrUnsupportedFeature, dialect)
+	}
+}
 
 func (d *Driver) Save(ctx context.Context, b *dbx.QueryBuilder, v any) (int64, error) {
+	if err := d.validateBuilder(b, true); err != nil {
+		return 0, err
+	}
 	q, args, err := compileUpsert(b, v, d.db.DriverName()) // 新增：INSERT ... ON CONFLICT/DUPLICATE
 	if err != nil {
 		return 0, err
@@ -179,11 +282,14 @@ func (d *Driver) Save(ctx context.Context, b *dbx.QueryBuilder, v any) (int64, e
 }
 
 func (d *Driver) Update(ctx context.Context, b *dbx.QueryBuilder, v any) (int64, error) {
+	if err := d.validateBuilder(b, true); err != nil {
+		return 0, err
+	}
 	q, args, err := compileUpdate(b, v)
 	if err != nil {
 		return 0, err
 	}
-	res, err := d.execContext(d.context(), q, args...)
+	res, err := d.execContext(ctx, q, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -192,11 +298,14 @@ func (d *Driver) Update(ctx context.Context, b *dbx.QueryBuilder, v any) (int64,
 }
 
 func (d *Driver) UpdateColumn(ctx context.Context, b *dbx.QueryBuilder, field string, value any) (int64, error) {
+	if err := d.validateBuilder(b, true); err != nil {
+		return 0, err
+	}
 	q, args, err := compileUpdateColumn(b, field, value)
 	if err != nil {
 		return 0, err
 	}
-	res, err := d.execContext(d.context(), q, args...)
+	res, err := d.execContext(ctx, q, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -205,11 +314,14 @@ func (d *Driver) UpdateColumn(ctx context.Context, b *dbx.QueryBuilder, field st
 }
 
 func (d *Driver) Delete(ctx context.Context, b *dbx.QueryBuilder) (int64, error) {
+	if err := d.validateBuilder(b, true); err != nil {
+		return 0, err
+	}
 	q, args, err := compileDelete(b)
 	if err != nil {
 		return 0, err
 	}
-	res, err := d.execContext(d.context(), q, args...)
+	res, err := d.execContext(ctx, q, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -218,6 +330,10 @@ func (d *Driver) Delete(ctx context.Context, b *dbx.QueryBuilder) (int64, error)
 }
 
 func (d *Driver) Scan(ctx context.Context, b *dbx.QueryBuilder, dest any) error {
+	if err := d.validateBuilder(b, false); err != nil {
+		return err
+	}
+	b = withDestinationModel(b, dest)
 	return d.First(ctx, b, dest)
 }
 
@@ -255,6 +371,9 @@ func mapErr(err error) error {
 }
 
 func tableName(b *dbx.QueryBuilder) string {
+	if b == nil {
+		return ""
+	}
 	if b.Table != "" {
 		return b.Table
 	}
@@ -281,25 +400,54 @@ func tableNameFromModel(model any) string {
 	return camelToSnake(t.Name())
 }
 
-func compileSelect(b *dbx.QueryBuilder) (string, []any, error) {
+func compileTail(b *dbx.QueryBuilder) (string, []any, error) {
 	table := tableName(b)
 	if table == "" {
 		return "", nil, fmt.Errorf("sqlx: missing table")
 	}
-	cols := "*"
-	if len(b.Selects) > 0 {
-		cols = strings.Join(b.Selects, ", ")
-	}
+	q := " FROM " + table
 	var args []any
+	for _, j := range b.Joins {
+		q += " " + j.Query
+		args = append(args, j.Args...)
+	}
 	where, wargs := compileWhere(b)
+	q += where
 	args = append(args, wargs...)
-	q := fmt.Sprintf("SELECT %s FROM %s%s", cols, table, where)
-	q += compileOrder(b)
+	if len(b.Groups) > 0 {
+		q += " GROUP BY " + strings.Join(b.Groups, ", ")
+	}
+	if b.Having != nil {
+		q += " HAVING " + b.Having.Query
+		args = append(args, b.Having.Args...)
+	}
+	return q, args, nil
+}
+func compileSelect(b *dbx.QueryBuilder) (string, []any, error) {
+	tail, args, err := compileTail(b)
+	if err != nil {
+		return "", nil, err
+	}
+	cols, err := selectColumns(b)
+	if err != nil {
+		return "", nil, err
+	}
+	selection := "*"
+	if len(cols) > 0 {
+		selection = strings.Join(cols, ", ")
+	}
+	if b.Distinct {
+		selection = "DISTINCT " + selection
+	}
+	q := "SELECT " + selection + tail + compileOrder(b)
 	if b.Limit > 0 {
 		q += " LIMIT ?"
 		args = append(args, b.Limit)
 	}
 	if b.Offset > 0 {
+		if b.Limit <= 0 {
+			return "", nil, fmt.Errorf("%w: OFFSET without LIMIT", dbx.ErrUnsupportedFeature)
+		}
 		q += " OFFSET ?"
 		args = append(args, b.Offset)
 	}
@@ -308,14 +456,31 @@ func compileSelect(b *dbx.QueryBuilder) (string, []any, error) {
 	}
 	return q, args, nil
 }
-
 func compileCount(b *dbx.QueryBuilder) (string, []any, error) {
-	table := tableName(b)
-	if table == "" {
-		return "", nil, fmt.Errorf("sqlx: missing table")
+	tail, args, err := compileTail(b)
+	if err != nil {
+		return "", nil, err
 	}
-	where, args := compileWhere(b)
-	return fmt.Sprintf("SELECT COUNT(*) FROM %s%s", table, where), args, nil
+	if len(b.Groups) == 0 && !b.Distinct {
+		return "SELECT COUNT(*)" + tail, args, nil
+	}
+	nb := b.Clone()
+	nb.OrderRaw = nil
+	nb.Orders = nil
+	nb.Limit = 0
+	nb.Offset = 0
+	nb.ForUpdate = false
+	if !nb.Distinct {
+		nb.Omits = nil
+	}
+	if len(nb.Groups) > 0 && !nb.Distinct && len(nb.Selects) == 0 {
+		nb.Selects = append([]string(nil), nb.Groups...)
+	}
+	inner, args, err := compileSelect(nb)
+	if err != nil {
+		return "", nil, err
+	}
+	return "SELECT COUNT(*) FROM (" + inner + ") AS gkit_count", args, nil
 }
 
 func compileWhere(b *dbx.QueryBuilder) (string, []any) {
@@ -365,7 +530,7 @@ func compileInsert(b *dbx.QueryBuilder, v any) (string, []any, error) {
 	if table == "" {
 		return "", nil, fmt.Errorf("sqlx: missing table")
 	}
-	cols, vals, err := structColumns(v)
+	cols, vals, err := writeColumns(b, v)
 	if err != nil {
 		return "", nil, err
 	}
@@ -379,7 +544,7 @@ func compileUpdate(b *dbx.QueryBuilder, v any) (string, []any, error) {
 	if table == "" {
 		return "", nil, fmt.Errorf("sqlx: missing table")
 	}
-	cols, vals, err := structColumns(v)
+	cols, vals, err := writeColumns(b, v)
 	if err != nil {
 		return "", nil, err
 	}
@@ -424,8 +589,14 @@ func compileDelete(b *dbx.QueryBuilder) (string, []any, error) {
 
 func structColumns(v any) ([]string, []any, error) {
 	rv := reflect.ValueOf(v)
-	for rv.Kind() == reflect.Ptr {
+	for rv.IsValid() && rv.Kind() == reflect.Ptr {
+		if rv.IsNil() {
+			return nil, nil, fmt.Errorf("sqlx: nil model")
+		}
 		rv = rv.Elem()
+	}
+	if !rv.IsValid() {
+		return nil, nil, fmt.Errorf("sqlx: nil model")
 	}
 	if rv.Kind() == reflect.Map {
 		return mapColumns(rv)
@@ -442,28 +613,115 @@ func structColumns(v any) ([]string, []any, error) {
 			continue
 		}
 		col := columnName(f)
+		if col == "-" {
+			continue
+		}
+		value := rv.Field(i)
+		if f.Anonymous && (value.Kind() == reflect.Struct || (value.Kind() == reflect.Ptr && value.Type().Elem().Kind() == reflect.Struct)) {
+			if value.Kind() == reflect.Ptr && value.IsNil() {
+				value = reflect.New(value.Type().Elem()).Elem()
+			}
+			cs, vs, err := structColumns(value.Interface())
+			if err != nil {
+				return nil, nil, err
+			}
+			cols = append(cols, cs...)
+			vals = append(vals, vs...)
+			continue
+		}
 		cols = append(cols, col)
-		// TODO: zero value Omit
-		vals = append(vals, rv.Field(i).Interface())
+		vals = append(vals, value.Interface())
 	}
 	return cols, vals, nil
 }
-
 func mapColumns(rv reflect.Value) ([]string, []any, error) {
+	keys := rv.MapKeys()
+	sort.Slice(keys, func(i, j int) bool { return fmt.Sprint(keys[i].Interface()) < fmt.Sprint(keys[j].Interface()) })
 	var cols []string
 	var vals []any
-	for _, k := range rv.MapKeys() {
+	for _, k := range keys {
 		cols = append(cols, fmt.Sprint(k.Interface()))
 		vals = append(vals, rv.MapIndex(k).Interface())
 	}
 	return cols, vals, nil
 }
-
 func columnName(f reflect.StructField) string {
-	if j := f.Tag.Get("json"); j != "" {
-		return strings.Split(j, ",")[0]
+	if tag, ok := f.Tag.Lookup("db"); ok && strings.Split(tag, ",")[0] != "" {
+		return strings.Split(tag, ",")[0]
+	}
+	if j := strings.Split(f.Tag.Get("json"), ",")[0]; j != "" {
+		return j
 	}
 	return camelToSnake(f.Name)
+}
+func filterColumns(b *dbx.QueryBuilder, cols []string, vals []any) ([]string, []any, error) {
+	var selected []string
+	var values []any
+	for i, col := range cols {
+		omit := false
+		for _, name := range b.Omits {
+			if name == col || name == "*" {
+				omit = true
+			}
+		}
+		include := len(b.Selects) == 0
+		for _, name := range b.Selects {
+			if name == col || name == "*" {
+				include = true
+			}
+		}
+		if omit || !include {
+			continue
+		}
+		selected = append(selected, col)
+		if vals != nil {
+			values = append(values, vals[i])
+		}
+	}
+	if len(selected) == 0 {
+		return nil, nil, fmt.Errorf("sqlx: no columns selected")
+	}
+	return selected, values, nil
+}
+func writeColumns(b *dbx.QueryBuilder, v any) ([]string, []any, error) {
+	cols, vals, err := structColumns(v)
+	if err != nil {
+		return nil, nil, err
+	}
+	return filterColumns(b, cols, vals)
+}
+func withDestinationModel(b *dbx.QueryBuilder, dest any) *dbx.QueryBuilder {
+	if b.Model != nil || (len(b.Omits) == 0 && len(b.Joins) == 0) {
+		return b
+	}
+	nb := b.Clone()
+	t := reflect.TypeOf(dest)
+	for t != nil && (t.Kind() == reflect.Ptr || t.Kind() == reflect.Slice || t.Kind() == reflect.Array) {
+		t = t.Elem()
+	}
+	if t != nil && t.Kind() == reflect.Struct {
+		nb.Model = reflect.New(t).Interface()
+	}
+	return nb
+}
+func (d *Driver) validateBuilder(b *dbx.QueryBuilder, write bool) error {
+	if b == nil {
+		return fmt.Errorf("sqlx: missing query builder")
+	}
+	if len(b.ReturningColumns) > 0 {
+		return fmt.Errorf("%w: SQLX RETURNING", dbx.ErrUnsupportedFeature)
+	}
+	if b.ForUpdate {
+		switch strings.ToLower(d.db.DriverName()) {
+		case "mysql", "postgres", "postgresql", "pgx":
+		default:
+			return fmt.Errorf("%w: FOR UPDATE on %s", dbx.ErrUnsupportedFeature, d.db.DriverName())
+		}
+	}
+	if write && (len(b.Joins) > 0 || len(b.Groups) > 0 || b.Having != nil || b.Distinct) {
+		return fmt.Errorf("%w: write with join/group/having/distinct", dbx.ErrUnsupportedFeature)
+	}
+	return nil
 }
 
 // camelToSnake
@@ -496,6 +754,20 @@ func compileUpsert(b *dbx.QueryBuilder, v any, dialect string) (string, []any, e
 		return "", nil, err
 	}
 
+	columns, values, err = filterColumns(b, columns, values)
+	if err != nil {
+		return "", nil, err
+	}
+	filteredPK := pks[:0]
+	for _, pk := range pks {
+		for _, col := range columns {
+			if col == pk {
+				filteredPK = append(filteredPK, pk)
+			}
+		}
+	}
+	pks = filteredPK
+
 	// 2. 构建基础 INSERT 部分
 	// 结果如: INSERT INTO users (id, name, age) VALUES (?, ?, ?)
 	var query strings.Builder
@@ -525,7 +797,12 @@ func compileUpsert(b *dbx.QueryBuilder, v any, dialect string) (string, []any, e
 
 	// 边缘情况：如果除了主键没有其他字段，执行 DO NOTHING
 	if len(updateCols) == 0 {
-		return compileDoNothing(query.String(), dialect)
+		if strings.EqualFold(dialect, "mysql") {
+			col := columns[0]
+			return query.String() + " ON DUPLICATE KEY UPDATE " + col + "=" + col, values, nil
+		}
+		q, _, err := compileDoNothing(query.String(), dialect)
+		return q, values, err
 	}
 
 	// 4. 根据方言追加 Upsert 子句
@@ -553,7 +830,7 @@ func compileUpsert(b *dbx.QueryBuilder, v any, dialect string) (string, []any, e
 		query.WriteString(strings.Join(updates, ", "))
 
 	default:
-		return "", nil, fmt.Errorf("sqlx: unsupported dialect %q for upsert", dialect)
+		return "", nil, fmt.Errorf("%w: SQLX upsert dialect %q", dbx.ErrUnsupportedFeature, dialect)
 	}
 
 	return query.String(), values, nil
@@ -674,6 +951,6 @@ func compileDoNothing(baseQuery, dialect string) (string, []any, error) {
 	case "postgres", "postgresql", "sqlite", "sqlite3":
 		return baseQuery + " ON CONFLICT DO NOTHING", nil, nil
 	default:
-		return "", nil, fmt.Errorf("sqlx: unsupported dialect %q", dialect)
+		return "", nil, fmt.Errorf("%w: SQLX dialect %q", dbx.ErrUnsupportedFeature, dialect)
 	}
 }
