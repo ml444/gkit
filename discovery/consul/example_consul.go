@@ -19,7 +19,7 @@ func ExampleConsulRegistry() {
 	config.Address = "localhost:8500" // Default consul agent address
 
 	// Create consul registry with options
-	registry, err := NewConsulRegistry(config, 
+	registry, err := NewConsulRegistry(config,
 		WithHealthCheck(true), // Enable health checking
 		WithTTL(60),           // Set TTL to 60 seconds
 	)

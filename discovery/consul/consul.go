@@ -3,6 +3,7 @@ package consul
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/ml444/gkit/discovery"
 )
 
+var ErrContextUnsupported = errors.New("consul: TTL health checks require an agent with UpdateTTLOpts context support")
 var _ discovery.ServiceRegistry = (*ConsulRegistry)(nil)
 
 type agentAPI interface {
@@ -26,16 +28,19 @@ type healthAPI interface {
 
 // ConsulRegistry implements discovery.ServiceRegistry using Consul
 type ConsulRegistry struct {
-	agent        agentAPI
-	health       healthAPI
-	serviceMap   sync.Map
-	deregisterCh chan string
-	healthCheck  bool
-	ttl          int
-	cacheTTL     time.Duration
-	ttlCancels   sync.Map
-	closeOnce    sync.Once
-	closed       chan struct{}
+	agent       agentAPI
+	health      healthAPI
+	serviceMap  sync.Map
+	opMu        sync.Mutex
+	wg          sync.WaitGroup
+	healthCheck bool
+	ttl         int
+	cacheTTL    time.Duration
+	ttlCancels  sync.Map
+	closeOnce   sync.Once
+	closed      chan struct{}
+	ctx         context.Context
+	cancel      context.CancelFunc
 }
 
 // cacheEntry holds cached instances with an expiry so stale entries are
@@ -75,22 +80,35 @@ func NewConsulRegistry(config *consulapi.Config, options ...ConsulRegistryOption
 	return NewConsulRegistryWithAPI(client.Agent(), client.Health(), options...)
 }
 
+// NewConsulRegistryWithAPI accepts an injected agent. TTL health checks require
+// UpdateTTLOpts so heartbeat requests can be cancelled during shutdown. The
+// standard Consul SDK agent implements this method.
 func NewConsulRegistryWithAPI(agent agentAPI, health healthAPI, options ...ConsulRegistryOption) (*ConsulRegistry, error) {
 	registry := &ConsulRegistry{
-		agent:        agent,
-		health:       health,
-		deregisterCh: make(chan string, 100),
-		healthCheck:  true,
-		ttl:          60,
-		cacheTTL:     10 * time.Second,
-		closed:       make(chan struct{}),
+		agent:  agent,
+		health: health,
+
+		healthCheck: true,
+		ttl:         60,
+		cacheTTL:    10 * time.Second,
+		closed:      make(chan struct{}),
 	}
 
 	for _, option := range options {
 		option(registry)
 	}
 
-	registry.startMonitoring()
+	if registry.ttl <= 0 {
+		return nil, fmt.Errorf("consul: TTL must be positive")
+	}
+	// A context-free heartbeat cannot be interrupted during Close. Reject it
+	// rather than silently leaking a blocked heartbeat or hanging shutdown.
+	if registry.healthCheck {
+		if _, ok := agent.(ttlAgentWithContext); !ok {
+			return nil, ErrContextUnsupported
+		}
+	}
+	registry.ctx, registry.cancel = context.WithCancel(context.Background())
 	return registry, nil
 }
 
@@ -101,6 +119,18 @@ func copyInstances(instances []discovery.ServiceInstancer) []discovery.ServiceIn
 }
 
 func (r *ConsulRegistry) Register(ctx context.Context, instance discovery.ServiceInstancer) error {
+	ctx, cancel := r.operation(ctx)
+	defer cancel()
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	select {
+	case <-r.closed:
+		return discovery.ErrClosed
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if instance == nil {
 		return fmt.Errorf("instance cannot be nil")
 	}
@@ -128,7 +158,7 @@ func (r *ConsulRegistry) Register(ctx context.Context, instance discovery.Servic
 		}
 	}
 
-	if err := r.agent.ServiceRegister(service); err != nil {
+	if err := r.register(ctx, service); err != nil {
 		return fmt.Errorf("failed to register service: %w", err)
 	}
 
@@ -141,36 +171,50 @@ func (r *ConsulRegistry) Register(ctx context.Context, instance discovery.Servic
 }
 
 func (r *ConsulRegistry) Deregister(ctx context.Context, instance discovery.ServiceInstancer) error {
+	ctx, cancel := r.operation(ctx)
+	defer cancel()
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	select {
+	case <-r.closed:
+		return discovery.ErrClosed
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if instance == nil {
 		return fmt.Errorf("instance cannot be nil")
 	}
 
 	if cancel, ok := r.ttlCancels.LoadAndDelete(instance.GetID()); ok {
-		cancel.(context.CancelFunc)()
+		worker := cancel.(*ttlWorker)
+		worker.cancel()
+		<-worker.done
 	}
 
-	if err := r.agent.ServiceDeregister(instance.GetID()); err != nil {
+	if err := r.deregister(ctx, instance.GetID()); err != nil {
 		return fmt.Errorf("failed to deregister service: %w", err)
 	}
 
 	r.serviceMap.Delete(instance.GetName())
 
-	select {
-	case r.deregisterCh <- instance.GetName():
-	case <-r.closed:
-	}
-
 	return nil
 }
 
 func (r *ConsulRegistry) GetServiceInstances(ctx context.Context, serviceName string) ([]discovery.ServiceInstancer, error) {
+	ctx, cancel := r.operation(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if v, ok := r.serviceMap.Load(serviceName); ok {
 		if entry, ok := v.(*cacheEntry); ok && r.cacheTTL > 0 && time.Now().Before(entry.expireAt) {
 			return copyInstances(entry.instances), nil
 		}
 	}
 
-	services, _, err := r.health.Service(serviceName, "", true, nil)
+	services, _, err := r.health.Service(serviceName, "", true, (&consulapi.QueryOptions{}).WithContext(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get service instances: %w", err)
 	}
@@ -208,37 +252,36 @@ func (r *ConsulRegistry) GetServiceInstances(ctx context.Context, serviceName st
 
 func (r *ConsulRegistry) Close() error {
 	r.closeOnce.Do(func() {
+		r.cancel()
 		close(r.closed)
-		close(r.deregisterCh)
-	})
-	r.ttlCancels.Range(func(key, value any) bool {
-		value.(context.CancelFunc)()
-		r.ttlCancels.Delete(key)
-		return true
+		r.opMu.Lock()
+		defer r.opMu.Unlock()
+		r.ttlCancels.Range(func(key, value any) bool { value.(*ttlWorker).cancel(); r.ttlCancels.Delete(key); return true })
+		r.wg.Wait()
 	})
 	return nil
 }
 
-func (r *ConsulRegistry) startMonitoring() {
-	go func() {
-		for serviceName := range r.deregisterCh {
-			r.serviceMap.Delete(serviceName)
-		}
-	}()
+type ttlWorker struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func (r *ConsulRegistry) startTTLPings(serviceID string) {
-	if cancel, ok := r.ttlCancels.Load(serviceID); ok {
-		cancel.(context.CancelFunc)()
+	if old, ok := r.ttlCancels.LoadAndDelete(serviceID); ok {
+		w := old.(*ttlWorker)
+		w.cancel()
+		<-w.done
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	r.ttlCancels.Store(serviceID, cancel)
-
+	ctx, cancel := context.WithCancel(r.ctx)
+	w := &ttlWorker{cancel, make(chan struct{})}
+	r.ttlCancels.Store(serviceID, w)
+	r.wg.Add(1)
 	go func() {
-		ticker := time.NewTicker(time.Duration(r.ttl/2) * time.Second)
+		defer r.wg.Done()
+		defer close(w.done)
+		ticker := time.NewTicker(time.Duration(r.ttl) * time.Second / 2)
 		defer ticker.Stop()
-
 		for {
 			select {
 			case <-ctx.Done():
@@ -246,8 +289,38 @@ func (r *ConsulRegistry) startTTLPings(serviceID string) {
 			case <-r.closed:
 				return
 			case <-ticker.C:
-				_ = r.agent.UpdateTTL(fmt.Sprintf("service:%s", serviceID), "", "passing")
+				call, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = r.agent.(ttlAgentWithContext).UpdateTTLOpts(fmt.Sprintf("service:%s", serviceID), "", "passing", (&consulapi.QueryOptions{}).WithContext(call))
+				cancel()
 			}
 		}
 	}()
+}
+
+type ttlAgentWithContext interface {
+	UpdateTTLOpts(string, string, string, *consulapi.QueryOptions) error
+}
+
+func (r *ConsulRegistry) operation(ctx context.Context) (context.Context, func()) {
+	call, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(r.ctx, cancel)
+	return call, func() { stop(); cancel() }
+}
+
+func (r *ConsulRegistry) register(ctx context.Context, service *consulapi.AgentServiceRegistration) error {
+	if agent, ok := r.agent.(interface {
+		ServiceRegisterOpts(*consulapi.AgentServiceRegistration, consulapi.ServiceRegisterOpts) error
+	}); ok {
+		return agent.ServiceRegisterOpts(service, (consulapi.ServiceRegisterOpts{}).WithContext(ctx))
+	}
+	return r.agent.ServiceRegister(service)
+}
+
+func (r *ConsulRegistry) deregister(ctx context.Context, id string) error {
+	if agent, ok := r.agent.(interface {
+		ServiceDeregisterOpts(string, *consulapi.QueryOptions) error
+	}); ok {
+		return agent.ServiceDeregisterOpts(id, (&consulapi.QueryOptions{}).WithContext(ctx))
+	}
+	return r.agent.ServiceDeregister(id)
 }

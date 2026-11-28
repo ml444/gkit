@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
+	api "github.com/hashicorp/consul/api"
 	consulapi "github.com/hashicorp/consul/api"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/ml444/gkit/discovery"
 )
@@ -27,6 +31,13 @@ func (f *fakeAgent) ServiceDeregister(id string) error {
 }
 
 func (f *fakeAgent) UpdateTTL(string, string, string) error { return nil }
+
+func (f *fakeAgent) UpdateTTLOpts(id, output, status string, q *consulapi.QueryOptions) error {
+	if err := q.Context().Err(); err != nil {
+		return err
+	}
+	return f.UpdateTTL(id, output, status)
+}
 
 type fakeHealth struct {
 	entries map[string][]*consulapi.ServiceEntry
@@ -128,5 +139,176 @@ func TestConsulRegistry_DeregisterInvalidatesCache(t *testing.T) {
 	_, err = reg.GetServiceInstances(ctx, "svc")
 	if !errors.Is(err, discovery.ErrNotFound) {
 		t.Fatalf("expected cache invalidation after deregister, got %v", err)
+	}
+}
+
+func TestCloseAndDeregisterAreSafe(t *testing.T) {
+	r, err := NewConsulRegistryWithAPI(&fakeAgent{services: make(map[string]*consulapi.AgentServiceRegistration)}, &fakeHealth{}, WithTTL(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins := &discovery.ServiceInstance{ID: "x", Name: "s"}
+	if err = r.Register(context.Background(), ins); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.Deregister(context.Background(), ins); !errors.Is(err, discovery.ErrClosed) {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentRegisterDeregisterClose(t *testing.T) {
+	reg, err := NewConsulRegistryWithAPI(&fakeAgent{services: make(map[string]*consulapi.AgentServiceRegistration)}, &fakeHealth{}, WithHealthCheck(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	ins := &discovery.ServiceInstance{ID: "race", Name: "svc"}
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = reg.Register(context.Background(), ins)
+			_ = reg.Deregister(context.Background(), ins)
+		}()
+	}
+	wg.Add(1)
+	go func() { defer wg.Done(); _ = reg.Close() }()
+	wg.Wait()
+	_ = reg.Close()
+}
+
+func startConsulContainer(t *testing.T) (*consulapi.Client, func()) {
+	t.Helper()
+	ctx := context.Background()
+
+	req := testcontainers.ContainerRequest{
+		Image:        "hashicorp/consul:1.17",
+		ExposedPorts: []string{"8500/tcp"},
+		Cmd:          []string{"agent", "-dev", "-client=0.0.0.0"},
+		WaitingFor:   wait.ForHTTP("/v1/status/leader").WithPort("8500/tcp").WithStartupTimeout(60 * time.Second),
+	}
+
+	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: req,
+		Started:          true,
+	})
+	if err != nil {
+		t.Fatalf("start consul: %v", err)
+	}
+
+	host, err := container.Host(ctx)
+	if err != nil {
+		t.Fatalf("host: %v", err)
+	}
+	port, err := container.MappedPort(ctx, "8500/tcp")
+	if err != nil {
+		t.Fatalf("port: %v", err)
+	}
+
+	client, err := consulapi.NewClient(&consulapi.Config{Address: host + ":" + port.Port()})
+	if err != nil {
+		t.Fatalf("consul client: %v", err)
+	}
+
+	cleanup := func() {
+		_ = container.Terminate(ctx)
+	}
+	return client, cleanup
+}
+
+func TestConsulRegistry_Integration(t *testing.T) {
+	client, cleanup := startConsulContainer(t)
+	defer cleanup()
+
+	reg, err := NewConsulRegistryWithAPI(client.Agent(), client.Health(), WithHealthCheck(false))
+	if err != nil {
+		t.Fatalf("new registry: %v", err)
+	}
+	defer reg.Close()
+
+	ctx := context.Background()
+	ins := &discovery.ServiceInstance{
+		ID: "ins-1", Name: "demo", Address: "127.0.0.1", Port: 8080,
+	}
+	if err := reg.Register(ctx, ins); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// Register updates health via agent; query may need a short wait for catalog.
+	time.Sleep(500 * time.Millisecond)
+	reg.serviceMap.Delete("demo")
+
+	instances, err := reg.GetServiceInstances(ctx, "demo")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if len(instances) == 0 {
+		t.Fatal("expected at least one instance")
+	}
+
+	if err := reg.Deregister(ctx, ins); err != nil {
+		t.Fatalf("deregister: %v", err)
+	}
+}
+
+type reviewBlockingAgent struct{ entered, release chan struct{} }
+
+func (a *reviewBlockingAgent) ServiceRegister(*api.AgentServiceRegistration) error { return nil }
+func (a *reviewBlockingAgent) ServiceDeregister(string) error                      { return nil }
+func (a *reviewBlockingAgent) UpdateTTL(string, string, string) error {
+	panic("context-free heartbeat called")
+}
+func (a *reviewBlockingAgent) UpdateTTLOpts(_, _, _ string, q *api.QueryOptions) error {
+	close(a.entered)
+	select {
+	case <-q.Context().Done():
+		return q.Context().Err()
+	case <-a.release:
+		return nil
+	}
+}
+func TestRegressionCloseBlockedTTL(t *testing.T) {
+	a := &reviewBlockingAgent{make(chan struct{}), make(chan struct{})}
+	r, err := NewConsulRegistryWithAPI(a, &fakeHealth{}, WithTTL(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Register(context.Background(), &discovery.ServiceInstance{ID: "1", Name: "svc"})
+	<-a.entered
+	done := make(chan error, 1)
+	go func() { done <- r.Close() }()
+	select {
+	case <-done:
+		close(a.release)
+		return
+	case <-time.After(time.Second):
+		t.Error("Close blocked on uncancellable UpdateTTL")
+	}
+	close(a.release)
+	<-done
+}
+
+type reviewLegacyAgent struct{}
+
+func (reviewLegacyAgent) ServiceRegister(*api.AgentServiceRegistration) error { return nil }
+func (reviewLegacyAgent) ServiceDeregister(string) error                      { return nil }
+func (reviewLegacyAgent) UpdateTTL(string, string, string) error              { return nil }
+
+func TestHeartbeatRejectsContextFreeAgent(t *testing.T) {
+	if _, err := NewConsulRegistryWithAPI(reviewLegacyAgent{}, &fakeHealth{}); err != ErrContextUnsupported {
+		t.Fatalf("expected context validation error, got %v", err)
+	}
+	r, err := NewConsulRegistryWithAPI(reviewLegacyAgent{}, &fakeHealth{}, WithHealthCheck(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
