@@ -2,8 +2,11 @@ package metrics
 
 import (
 	"context"
+	"github.com/ml444/gkit/errorx"
+	"github.com/ml444/gkit/internal/responsewriter"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ml444/gkit/middleware"
@@ -26,48 +29,78 @@ func (nopRecorder) ObserveDuration(string, string, time.Duration) {}
 func (nopRecorder) ObserveDurationWithTrace(string, string, time.Duration, header.TraceInfo) {
 }
 
-var defaultRecorder Recorder = nopRecorder{}
+type recorderHolder struct{ recorder Recorder }
 
-// SetRecorder sets the global metrics recorder (e.g. Prometheus).
-func SetRecorder(r Recorder) {
-	if r != nil {
-		defaultRecorder = r
+var defaultRecorder atomic.Pointer[recorderHolder]
+
+func currentRecorder() Recorder {
+	if h := defaultRecorder.Load(); h != nil {
+		return h.recorder
 	}
+	return nopRecorder{}
 }
 
-// HTTPMiddleware records HTTP request metrics.
-func HTTPMiddleware() middleware.HttpMiddleware {
+// SetRecorder publishes a recorder safely. Each request uses one snapshot.
+func SetRecorder(r Recorder) {
+	if r != nil {
+		defaultRecorder.Store(&recorderHolder{r})
+	}
+}
+func HTTPMiddleware() middleware.HttpMiddleware { return httpMiddleware(currentRecorder) }
+
+// HTTPMiddlewareWithRecorder isolates metrics from the process-global recorder.
+func HTTPMiddlewareWithRecorder(r Recorder) middleware.HttpMiddleware {
+	if r == nil {
+		r = nopRecorder{}
+	}
+	return httpMiddleware(func() Recorder { return r })
+}
+func httpMiddleware(recorder func() Recorder) middleware.HttpMiddleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rec := recorder()
 			start := time.Now()
 			sw := &statusCapture{ResponseWriter: w}
-			next.ServeHTTP(sw, r)
-			path := r.URL.Path
-			if tmpl := httpx.RoutePattern(r); tmpl != "" { // 形如 /user/{id}
-				path = tmpl
-			}
-			defaultRecorder.IncRequests(r.Method, path, sw.status)
-			defaultRecorder.ObserveDurationWithTrace(r.Method, path, time.Since(start), header.TraceInfoFromRequest(r))
+			completed := false
+			defer func() {
+				code := sw.status
+				if code == 0 {
+					code = 200
+					if !completed {
+						code = 500
+					}
+				}
+				path := httpx.RoutePattern(r)
+				if path == "" {
+					path = "__unmatched__"
+				}
+				rec.IncRequests(r.Method, path, code)
+				rec.ObserveDurationWithTrace(r.Method, path, time.Since(start), header.TraceInfoFromRequest(r))
+			}()
+			next.ServeHTTP(responsewriter.Preserve(sw, w), r)
+			completed = true
 		})
 	}
 }
-
-// Server records service-layer metrics using transport path.
-func Server() middleware.Middleware {
+func Server() middleware.Middleware { return serviceMiddleware(currentRecorder) }
+func ServerWithRecorder(r Recorder) middleware.Middleware {
+	if r == nil {
+		r = nopRecorder{}
+	}
+	return serviceMiddleware(func() Recorder { return r })
+}
+func serviceMiddleware(recorder func() Recorder) middleware.Middleware {
 	return func(next middleware.ServiceHandler) middleware.ServiceHandler {
-		return func(ctx context.Context, req interface{}) (interface{}, error) {
+		return func(ctx context.Context, req any) (any, error) {
+			rec := recorder()
 			start := time.Now()
 			path := "unknown"
 			if tr, ok := transport.FromContext(ctx); ok {
 				path = tr.Path()
 			}
 			rsp, err := next(ctx, req)
-			status := 200
-			if err != nil {
-				status = 500
-			}
-			defaultRecorder.IncRequests("RPC", path, status)
-			defaultRecorder.ObserveDurationWithTrace("RPC", path, time.Since(start), header.TraceInfoFromContext(ctx))
+			rec.IncRequests("RPC", path, errorx.Status(err))
+			rec.ObserveDurationWithTrace("RPC", path, time.Since(start), header.TraceInfoFromContext(ctx))
 			return rsp, err
 		}
 	}
@@ -78,16 +111,27 @@ type statusCapture struct {
 	status int
 }
 
+func (w *statusCapture) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *statusCapture) WriteHeader(code int) {
-	w.status = code
+	if w.status != 0 {
+		return
+	}
+	if code >= 200 || code == 101 {
+		w.status = code
+	}
 	w.ResponseWriter.WriteHeader(code)
 }
-
 func (w *statusCapture) Write(b []byte) (int, error) {
 	if w.status == 0 {
-		w.status = http.StatusOK
+		w.WriteHeader(http.StatusOK)
 	}
 	return w.ResponseWriter.Write(b)
+}
+func (w *statusCapture) FlushError() error {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 // InMemoryRecorder is a simple thread-safe recorder for tests.
