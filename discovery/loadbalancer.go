@@ -98,17 +98,21 @@ func (lb *RoundRobinLoadBalancerImpl) Update(ctx context.Context, instance Servi
 	// Round-robin load balancer doesn't need to update state
 }
 
+type instanceKey struct{ service, id string }
+
+func loadKey(i ServiceInstancer) instanceKey { return instanceKey{i.GetName(), i.GetID()} }
+
 // LeastConnectionsLoadBalancerImpl implements least connections load balancing
 // 最小连接数负载均衡实现
 type LeastConnectionsLoadBalancerImpl struct {
-	connections map[string]int32
+	connections map[instanceKey]int32
 	mu          sync.Mutex
 }
 
 // NewLeastConnectionsLoadBalancer creates a new LeastConnectionsLoadBalancer
 func NewLeastConnectionsLoadBalancer() *LeastConnectionsLoadBalancerImpl {
 	return &LeastConnectionsLoadBalancerImpl{
-		connections: make(map[string]int32),
+		connections: make(map[instanceKey]int32),
 	}
 }
 
@@ -121,15 +125,17 @@ func (lb *LeastConnectionsLoadBalancerImpl) Select(ctx context.Context, instance
 	lb.mu.Lock()
 	defer lb.mu.Unlock()
 
-	active := make(map[string]struct{}, len(instances))
+	active := make(map[instanceKey]struct{}, len(instances))
+	services := make(map[string]bool)
 	for _, instance := range instances {
-		active[instance.GetID()] = struct{}{}
-		if _, exists := lb.connections[instance.GetID()]; !exists {
-			lb.connections[instance.GetID()] = 0
+		active[loadKey(instance)] = struct{}{}
+		services[instance.GetName()] = true
+		if _, exists := lb.connections[loadKey(instance)]; !exists {
+			lb.connections[loadKey(instance)] = 0
 		}
 	}
 	for id := range lb.connections {
-		if _, ok := active[id]; !ok {
+		if _, ok := active[id]; !ok && services[id.service] {
 			delete(lb.connections, id)
 		}
 	}
@@ -138,7 +144,7 @@ func (lb *LeastConnectionsLoadBalancerImpl) Select(ctx context.Context, instance
 	var minConn int32 = -1
 
 	for _, instance := range instances {
-		conn := lb.connections[instance.GetID()]
+		conn := lb.connections[loadKey(instance)]
 		if minConn == -1 || conn < minConn {
 			minConn = conn
 			selected = instance
@@ -146,7 +152,7 @@ func (lb *LeastConnectionsLoadBalancerImpl) Select(ctx context.Context, instance
 	}
 
 	// Increment connection count for selected instance
-	lb.connections[selected.GetID()]++
+	lb.connections[loadKey(selected)]++
 
 	return selected, nil
 }
@@ -157,8 +163,8 @@ func (lb *LeastConnectionsLoadBalancerImpl) Update(ctx context.Context, instance
 	defer lb.mu.Unlock()
 
 	// Decrement connection count
-	if conn, exists := lb.connections[instance.GetID()]; exists && conn > 0 {
-		lb.connections[instance.GetID()]--
+	if conn, exists := lb.connections[loadKey(instance)]; exists && conn > 0 {
+		lb.connections[loadKey(instance)]--
 	}
 }
 

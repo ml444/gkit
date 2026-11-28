@@ -89,10 +89,10 @@ func TestLeastConnectionsLoadBalancer_PruneStale(t *testing.T) {
 	lbImpl := lb
 	lbImpl.mu.Lock()
 	defer lbImpl.mu.Unlock()
-	if _, ok := lbImpl.connections["a"]; ok {
+	if _, ok := lbImpl.connections[loadKey(instances("a")[0])]; ok {
 		t.Fatal("expected stale instance a to be pruned")
 	}
-	if _, ok := lbImpl.connections["c"]; !ok {
+	if _, ok := lbImpl.connections[loadKey(instances("c")[0])]; !ok {
 		t.Fatal("expected instance c to remain")
 	}
 }

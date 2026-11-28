@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -92,8 +94,22 @@ func copyInstances(instances []ServiceInstancer) []ServiceInstancer {
 	return result
 }
 
+type fetchPanic struct{ value any }
+
 func (c *DiscoveryClient) fetchInstances(ctx context.Context, serviceName string) ([]ServiceInstancer, error) {
-	value, err, _ := c.fetchGroup.Do(serviceName, func() (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := c.fetchGroup.DoChan(serviceName, func() (value any, err error) {
+		// DoChan otherwise re-panics in an unrecoverable goroutine. Transfer
+		// the panic to waiting callers, and retain its original stack even if
+		// all callers have already cancelled their waits.
+		defer func() {
+			if p := recover(); p != nil {
+				log.Printf("discovery: registry panic: %v\n%s", p, debug.Stack())
+				value, err = &fetchPanic{value: p}, nil
+			}
+		}()
 		instances, err := c.registry.GetServiceInstances(ctx, serviceName)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get service instances: %w", err)
@@ -104,10 +120,18 @@ func (c *DiscoveryClient) fetchInstances(ctx context.Context, serviceName string
 		c.storeCache(serviceName, instances)
 		return instances, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case fetched := <-result:
+		if fetched.Err != nil {
+			return nil, fetched.Err
+		}
+		if p, ok := fetched.Val.(*fetchPanic); ok {
+			panic(p.value)
+		}
+		return fetched.Val.([]ServiceInstancer), nil
 	}
-	return value.([]ServiceInstancer), nil
 }
 
 func (c *DiscoveryClient) storeCache(serviceName string, instances []ServiceInstancer) {
@@ -170,7 +194,7 @@ func (c *DiscoveryClient) getInstancesFromCache(serviceName string) ([]ServiceIn
 
 	cached := value.(*cachedInstances)
 	if time.Since(cached.timestamp) > c.cacheTTL {
-		c.cache.Delete(serviceName)
+		c.cache.CompareAndDelete(serviceName, cached)
 		return nil, ErrNotFound
 	}
 
@@ -201,7 +225,7 @@ func (c *DiscoveryClient) RefreshCache(ctx context.Context, serviceName string) 
 // ClearCache clears the cache
 // 清除缓存
 func (c *DiscoveryClient) ClearCache() {
-	c.cache = sync.Map{}
+	c.cache.Clear()
 }
 
 // Close closes the client and the underlying registry

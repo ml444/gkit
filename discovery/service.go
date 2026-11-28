@@ -6,7 +6,6 @@ import (
 	"sync"
 )
 
-
 type ServiceInstancer interface {
 	// GetID returns the unique identifier of the service instance
 	// 获取服务实例的唯一标识符
@@ -48,6 +47,7 @@ type ServiceInstance struct {
 	Metadata    map[string]string `json:"metadata"`     // Additional metadata
 	HealthCheck string            `json:"health_check"` // Health check URL
 }
+
 func (s *ServiceInstance) GetID() string {
 	return s.ID
 }
@@ -92,6 +92,9 @@ type ServiceRegistry interface {
 
 // ErrNotFound is returned when a service is not found
 var ErrNotFound = errors.New("service not found")
+
+// ErrClosed indicates an operation on a closed registry.
+var ErrClosed = errors.New("discovery: registry closed")
 
 // DefaultRegistry is an in-memory service registry implementation
 // 默认的内存服务注册实现

@@ -3,6 +3,8 @@ package discovery
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -188,5 +190,28 @@ func TestDiscoveryClient_ClearCache(t *testing.T) {
 	}
 	if atomic.LoadInt32(&reg.getCalls) != 2 {
 		t.Fatalf("expected cache cleared, registry calls=%d", reg.getCalls)
+	}
+}
+
+type reviewPanicRegistry struct{ DefaultRegistry }
+
+func (*reviewPanicRegistry) GetServiceInstances(context.Context, string) ([]ServiceInstancer, error) {
+	panic("registry panic")
+}
+func TestRegressionDiscoveryPanicRecovery(t *testing.T) {
+	if os.Getenv("GKIT_REVIEW_PANIC_CHILD") == "1" {
+		defer func() {
+			if p := recover(); p != "registry panic" {
+				t.Errorf("expected original panic at caller, got %v", p)
+			}
+		}()
+		_, _ = NewDiscoveryClient(&reviewPanicRegistry{}).GetAllInstances(context.Background(), "svc")
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRegressionDiscoveryPanicRecovery$")
+	cmd.Env = append(os.Environ(), "GKIT_REVIEW_PANIC_CHILD=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("caller recovery did not contain registry panic: %v\n%s", err, out)
 	}
 }
