@@ -31,13 +31,22 @@ func Client(opt Options, next middleware.ServiceHandler) middleware.ServiceHandl
 	return func(ctx context.Context, req interface{}) (interface{}, error) {
 		var lastErr error
 		for attempt := 0; attempt < opt.MaxAttempts; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			rsp, err := next(ctx, req)
 			if err == nil || !opt.RetryIf(err) {
 				return rsp, err
 			}
 			lastErr = err
 			if attempt+1 < opt.MaxAttempts {
-				time.Sleep(opt.Backoff * time.Duration(attempt+1))
+				timer := time.NewTimer(opt.Backoff * time.Duration(attempt+1))
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
 			}
 		}
 		return nil, lastErr
