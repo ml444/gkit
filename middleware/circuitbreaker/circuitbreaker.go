@@ -28,46 +28,46 @@ type breaker struct {
 	threshold    int
 	openDuration time.Duration
 	openedAt     time.Time
+	generation   uint64
 }
 
 func newBreaker(threshold int, open time.Duration) *breaker {
 	return &breaker{threshold: threshold, openDuration: open, st: stateClosed}
 }
 
-func (b *breaker) allow() bool {
+func (b *breaker) allow() (uint64, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	switch b.st {
 	case stateOpen:
-		if time.Since(b.openedAt) >= b.openDuration {
-			b.st = stateHalfOpen
-			return true
+		if time.Since(b.openedAt) < b.openDuration {
+			return b.generation, false
 		}
-		return false
+		b.st = stateHalfOpen
+		b.generation++
+		return b.generation, true
 	case stateHalfOpen:
-		return false // 探测期间拒绝其余请求
+		return b.generation, false
 	default:
-		return true
+		return b.generation, true
 	}
 }
-
-func (b *breaker) record(success bool) {
+func (b *breaker) record(generation uint64, success bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if generation != b.generation {
+		return
+	}
 	if success {
 		b.failures = 0
 		b.st = stateClosed
 		return
 	}
-	if b.st == stateHalfOpen { // 探针失败：立即重新打开
-		b.st = stateOpen
-		b.openedAt = time.Now()
-		return
-	}
 	b.failures++
-	if b.failures >= b.threshold {
+	if b.st == stateHalfOpen || b.failures >= b.threshold {
 		b.st = stateOpen
 		b.openedAt = time.Now()
+		b.generation++
 	}
 }
 
@@ -87,8 +87,8 @@ func Server(opt Options) middleware.Middleware {
 		opt.OpenDuration = 30 * time.Second
 	}
 	if opt.MaxBreakers <= 0 {
-        opt.MaxBreakers = 5000 // 默认最多保留 5000 个路由规则
-    }
+		opt.MaxBreakers = 5000 // 默认最多保留 5000 个路由规则
+	}
 	cache := lru.NewLRUCache[string, *breaker](opt.MaxBreakers)
 	return func(next middleware.ServiceHandler) middleware.ServiceHandler {
 		return func(ctx context.Context, req interface{}) (interface{}, error) {
@@ -96,21 +96,16 @@ func Server(opt Options) middleware.Middleware {
 			if tr, ok := transport.FromContext(ctx); ok {
 				key = tr.Path()
 			}
-			var b *breaker
-            // 尝试从 LRU 获取，如果没有则新建
-            if val, ok := cache.Get(key); ok {
-                b = val
-            } else {
-                // 注意：高并发下可能会有多个请求同时走到这里并创建新 breaker
-                // 对于熔断器来说，偶尔的覆盖是可接受的。如果要求绝对精确，可以加一把细粒度的锁或者使用 golang.org/x/sync/singleflight
-                b = newBreaker(opt.Threshold, opt.OpenDuration)
-                cache.Put(key, b)
-            }
-			if !b.allow() {
+			b, ok := cache.Get(key)
+			if !ok {
+				b, _ = cache.LoadOrStore(key, newBreaker(opt.Threshold, opt.OpenDuration))
+			}
+			generation, allowed := b.allow()
+			if !allowed {
 				return nil, ErrOpen
 			}
 			rsp, err := next(ctx, req)
-			b.record(err == nil)
+			b.record(generation, err == nil)
 			return rsp, err
 		}
 	}
