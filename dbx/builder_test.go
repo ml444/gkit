@@ -36,7 +36,8 @@ func TestQueryBuilderConstructionAndClone(t *testing.T) {
 	if b := newQueryBuilder("widgets"); b.Table != "widgets" || b.Model != nil {
 		t.Fatalf("string builder: %#v", b)
 	}
-	if b := newQueryBuilder(testRow{}); b.Table != "test_rows" {
+	model := &testRow{}
+	if b := newQueryBuilder(model); b.Table != "test_rows" || b.Model != model {
 		t.Fatalf("table builder: %#v", b)
 	}
 	if b := newQueryBuilder(plainTestModel{}); b.Model == nil || b.Table != "" {

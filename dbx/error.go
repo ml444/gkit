@@ -13,6 +13,9 @@ import (
 )
 
 // ErrRecordNotFound is returned when a single row query finds no result.
+// ErrUnsupportedFeature identifies unavailable adapter/dialect capabilities.
+var ErrUnsupportedFeature = errors.New("dbx: unsupported feature")
+
 var ErrRecordNotFound = errors.New("dbx: record not found")
 
 // MapDriverError normalizes driver-specific not-found errors.

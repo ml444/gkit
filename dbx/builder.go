@@ -50,6 +50,7 @@ func newQueryBuilder(modelOrTable any) *QueryBuilder {
 		b.Table = v
 	case ITable:
 		b.Table = v.TableName()
+		b.Model = modelOrTable
 	default:
 		b.Model = modelOrTable
 	}
