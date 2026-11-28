@@ -96,20 +96,6 @@ func valueToTime(dt interface{}, layout string) (t time.Time, err error) {
 	return
 }
 
-func jsonMarshal(x interface{}) ([]byte, error) {
-	if m, ok := x.(proto.Message); ok {
-		return protojson.Marshal(m)
-	}
-	return json.Marshal(x)
-}
-
-func jsonUnmarshal(buf []byte, x interface{}) error {
-	if m, ok := x.(proto.Message); ok {
-		return protojson.Unmarshal(buf, m)
-	}
-	return json.Unmarshal(buf, x)
-}
-
 func (x *UserInfo) ToORM() dbx.ITModel {
 	return &TUserInfo{
 		LoginCount:  x.LoginCount,
@@ -192,7 +178,7 @@ func (x UserInfo_GroupIds) Value() (driver.Value, error) {
 	return string(b), err
 }
 
-func (x User) TableName() string {
+func (x *User) TableName() string {
 	return "my_user"
 }
 
@@ -440,18 +426,32 @@ func (dt User_DeletedAt) Value() (driver.Value, error) {
 }
 
 func (x *UserInfo) Scan(src interface{}) error {
+	var data []byte
 	switch buf := src.(type) {
 	case []byte:
-		return jsonUnmarshal(buf, x)
+		data = buf
 	case string:
-		return jsonUnmarshal([]byte(buf), x)
+		data = []byte(buf)
 	default:
 		return fmt.Errorf("UserInfo unsupported type [%s] to scan", buf)
 	}
+	if message, ok := interface{}(x).(proto.Message); ok {
+		return protojson.Unmarshal(data, message)
+	}
+	return json.Unmarshal(data, x)
 }
 
-func (x UserInfo) Value() (driver.Value, error) {
-	b, err := jsonMarshal(&x)
+func (x *UserInfo) Value() (driver.Value, error) {
+
+	if x == nil {
+		return nil, nil
+	}
+	if message, ok := interface{}(x).(proto.Message); ok {
+		b, err := protojson.Marshal(message)
+		return string(b), err
+	}
+	b, err := json.Marshal(x)
+
 	return string(b), err
 }
 
@@ -464,8 +464,13 @@ func (x *User_DetailBlob) Scan(src interface{}) error {
 	}
 }
 
-func (x User_DetailBlob) Value() (driver.Value, error) {
-	b, err := bytesMarshal(&x)
+func (x *User_DetailBlob) Value() (driver.Value, error) {
+
+	if x == nil {
+		return nil, nil
+	}
+	b, err := bytesMarshal(x)
+
 	return b, err
 }
 
@@ -525,7 +530,7 @@ func (x User_ClientLoginInfo) Value() (driver.Value, error) {
 
 type User_IgnoreData map[uint64]*UserInfo
 
-func (x Record) TableName() string {
+func (x *Record) TableName() string {
 	return "my_record"
 }
 

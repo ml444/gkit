@@ -13,7 +13,7 @@ import (
 
 {{ range .Messages }}
 	{{ if .Opts.TableName }}
-func (x {{ .Name }}) TableName() string {
+func (x *{{ .Name }}) TableName() string {
 	return {{ printf "%q" .Opts.TableName }}
 }
 

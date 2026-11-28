@@ -287,6 +287,7 @@ func parseMessages(g *protogen.GeneratedFile, messages []*protogen.Message, fiel
 			sType := serializeType(g, field)
 			sd := orm.SerializeDesc{
 				SerializerName:     strings.ToLower(typ),
+				PointerValue:       (field.Desc.Kind() == protoreflect.MessageKind || field.Desc.Kind() == protoreflect.GroupKind) && field.Desc.Cardinality() != protoreflect.Repeated && !field.Desc.IsMap(),
 				SerializerTypeName: sType,
 				FieldType:          ormField.NewType,
 			}

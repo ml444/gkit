@@ -35,8 +35,12 @@ func (x *{{ .SerializerTypeName }}) Scan(src interface{}) error {
 	}
 }
 
-func (x {{ .SerializerTypeName }}) Value() (driver.Value, error) {
-	b, err := bytesMarshal(&x)
+func (x {{ if .PointerValue }}*{{ end }}{{ .SerializerTypeName }}) Value() (driver.Value, error) {
+	{{ if .PointerValue }}
+ if x == nil { return nil,nil };b, err := bytesMarshal(x)
+ {{ else }}
+ b, err := bytesMarshal(&x)
+ {{ end }}
 	return b, err
 }
 {{ end }}

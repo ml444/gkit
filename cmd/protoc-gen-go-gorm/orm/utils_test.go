@@ -1,6 +1,9 @@
 package orm
 
-import "testing"
+import (
+	"go/parser"
+	"testing"
+)
 
 func TestIgnoreEmptyCondition(t *testing.T) {
 	tests := []struct {
@@ -18,5 +21,16 @@ func TestIgnoreEmptyCondition(t *testing.T) {
 		if got := IgnoreEmptyCondition(tt.oldTyp, tt.newTyp, tt.name); got != tt.want {
 			t.Errorf("IgnoreEmptyCondition(%q, %q, %q) = %q, want %q", tt.oldTyp, tt.newTyp, tt.name, got, tt.want)
 		}
+	}
+}
+
+func TestIndexClauseProducesGoExpression(t *testing.T) {
+	clause := &IndexClause{Indexs: []string{"idx_name", `idx_"quoted`}, Op: IndexOpKind_FORCE, For: IndexForKind_JOIN}
+	text := clause.ToString()
+	if _, err := parser.ParseExpr(text); err != nil {
+		t.Fatalf("invalid expression %s: %v", text, err)
+	}
+	if got := (&IndexClause{Indexs: []string{"idx_name"}}).ToString(); got != `hints.UseIndex("idx_name")` {
+		t.Fatal(got)
 	}
 }

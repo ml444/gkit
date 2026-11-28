@@ -222,7 +222,7 @@ func TestGenerateExternalJSONMessageUsesLocalWrapper(t *testing.T) {
 		"func (x *PoolMetadata) Scan(src interface{}) error",
 		"if message, ok := interface{}(x).(proto.Message); ok",
 		"return protojson.Unmarshal(data, (*pool.PoolTerms)(x))",
-		"b, err := protojson.Marshal((*pool.PoolTerms)(&x))",
+		"b, err := protojson.Marshal((*pool.PoolTerms)(x))",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("generated content does not contain %q\n%s", want, got)

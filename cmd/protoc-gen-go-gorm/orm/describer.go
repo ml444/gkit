@@ -53,6 +53,7 @@ type ORMField struct {
 
 type SerializeDesc struct {
 	IsIgnore           bool
+	PointerValue       bool
 	SerializerName     string
 	SerializerTypeName string
 	FieldType          string

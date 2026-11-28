@@ -27,14 +27,24 @@ func (x *{{ .SerializerTypeName }}) Scan(src interface{}) error {
 	return json.Unmarshal(data, x)
 }
 
-func (x {{ .SerializerTypeName }}) Value() (driver.Value, error) {
-	if message, ok := interface{}(&x).(proto.Message); ok {
-		b, err := protojson.Marshal(message)
-		return string(b), err
-	}
-	b, err := json.Marshal(&x)
-	return string(b), err
+func (x {{ if .PointerValue }}*{{ end }}{{ .SerializerTypeName }}) Value() (driver.Value, error) {
+ {{ if .PointerValue }}
+ if x == nil { return nil, nil }
+ if message, ok := interface{}(x).(proto.Message); ok {
+  b, err := protojson.Marshal(message)
+  return string(b), err
+ }
+ b, err := json.Marshal(x)
+ {{ else }}
+ if message, ok := interface{}(&x).(proto.Message); ok {
+  b, err := protojson.Marshal(message)
+  return string(b), err
+ }
+ b, err := json.Marshal(&x)
+ {{ end }}
+ return string(b), err
 }
+
 {{ end }}
 `
 
@@ -62,8 +72,9 @@ func (x *{{ .SerializerTypeName }}) Scan(src interface{}) error {
 	return protojson.Unmarshal(data, (*{{ .FieldType }})(x))
 }
 
-func (x {{ .SerializerTypeName }}) Value() (driver.Value, error) {
-	b, err := protojson.Marshal((*{{ .FieldType }})(&x))
+func (x *{{ .SerializerTypeName }}) Value() (driver.Value, error) {
+	if x == nil { return nil,nil }
+ b, err := protojson.Marshal((*{{ .FieldType }})(x))
 	return string(b), err
 }
 {{ end }}

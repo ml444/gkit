@@ -26,9 +26,7 @@ func (x *IndexClause) ToString() string {
 		if i > 0 {
 			buf.WriteByte(',')
 		}
-		buf.WriteByte('"')
 		buf.WriteString(strconv.Quote(key))
-		buf.WriteByte('"')
 	}
 	buf.WriteByte(')')
 
