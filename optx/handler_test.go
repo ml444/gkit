@@ -113,7 +113,7 @@ func Test_stringHandler_Apply(t *testing.T) {
 		if val == "" {
 			return errors.New("test error")
 		}
-		if val == s {
+		if val != s {
 			return errors.New("valueError")
 		}
 		return nil

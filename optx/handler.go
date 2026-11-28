@@ -2,7 +2,7 @@ package optx
 
 import (
 	"errors"
-	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,7 +16,7 @@ var (
 		err := errorx.CreateErrorf(
 			errorx.DefaultStatusCode,
 			errorx.ErrCodeInvalidParamSys,
-			fmt.Sprintf("ths %s type handler, unexpected type: %T value: %v", typ, value, value),
+			"ths %s type handler, unexpected type: %T value: %v", typ, value, value,
 		)
 		if len(es) == 1 {
 			return err.WithCause(es[0])
@@ -295,6 +295,9 @@ func (h *int32RangeHandler) exactValue(v interface{}) (begin, end int32, err err
 }
 
 func (h *int32RangeHandler) Apply(v interface{}) error {
+	if h.ignoreZero && emptyRangeInput(v) {
+		return nil
+	}
 	begin, end, err := h.exactValue(v)
 	if err != nil {
 		return err
@@ -428,6 +431,9 @@ func (h *int64RangeHandler) exactValue(v interface{}) (begin, end int64, err err
 }
 
 func (h *int64RangeHandler) Apply(v interface{}) error {
+	if h.ignoreZero && emptyRangeInput(v) {
+		return nil
+	}
 	begin, end, err := h.exactValue(v)
 	if err != nil {
 		return err
@@ -564,6 +570,9 @@ func (h *uint32RangeHandler) exactValue(v interface{}) (begin, end uint32, err e
 }
 
 func (h *uint32RangeHandler) Apply(v interface{}) error {
+	if h.ignoreZero && emptyRangeInput(v) {
+		return nil
+	}
 	begin, end, err := h.exactValue(v)
 	if err != nil {
 		return err
@@ -695,6 +704,9 @@ func (h *uint64RangeHandler) exactValue(v interface{}) (begin, end uint64, err e
 }
 
 func (h *uint64RangeHandler) Apply(v interface{}) error {
+	if h.ignoreZero && emptyRangeInput(v) {
+		return nil
+	}
 	begin, end, err := h.exactValue(v)
 	if err != nil {
 		return err
@@ -759,4 +771,22 @@ func split2Uint64(vv string, typStr string, bitSize int) (begin, end uint64, err
 		}
 	}
 	return
+}
+
+func emptyRangeInput(v any) bool {
+	if v == nil {
+		return true
+	}
+	r := reflect.ValueOf(v)
+	for r.Kind() == reflect.Ptr {
+		if r.IsNil() {
+			return true
+		}
+		r = r.Elem()
+	}
+	switch r.Kind() {
+	case reflect.String, reflect.Slice:
+		return r.Len() == 0
+	}
+	return false
 }
