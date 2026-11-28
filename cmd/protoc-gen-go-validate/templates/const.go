@@ -12,7 +12,7 @@ const ConstTpl = `{{ $f := .Field }}{{ $r := .Rules }}
 			{{- else }}
 			err := {{GetAliasName}}ValidationError(
 				{{.ErrCode}}, 
-				fmt.Sprintf("[{{ $f.GoName }}] value must equal %s", {{ lit $r.GetConst }}),
+				fmt.Sprintf("[{{ $f.GoName }}] value must equal %v", {{ lit $r.GetConst }}),
 				nil,
 			)
 			{{- end }}

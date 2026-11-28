@@ -100,7 +100,11 @@ func generateFileContent(gen *protogen.Plugin, file *protogen.File, g *protogen.
 	if err := tmpl.Lookup("validate").Execute(buf, validateCtx); err != nil {
 		return fmt.Errorf("execute validate template for %s: %w", file.Desc.Path(), err)
 	}
-	if _, err := g.Write(buf.Bytes()); err != nil {
+	body, err := normalizeImports(buf.Bytes(), string(file.GoPackageName))
+	if err != nil {
+		return err
+	}
+	if _, err := g.Write(body); err != nil {
 		return fmt.Errorf("write validate output for %s: %w", file.Desc.Path(), err)
 	}
 	return nil
