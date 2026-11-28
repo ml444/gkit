@@ -8,9 +8,9 @@ import (
 	"sync"
 	"testing"
 
-	clientv3 "go.etcd.io/etcd/client/v3"
-	"go.etcd.io/etcd/api/v3/mvccpb"
 	"github.com/ml444/gkit/discovery"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 type fakeEtcdClient struct {
@@ -148,4 +148,35 @@ func TestEtcdRegistry_InvalidateCacheForKey(t *testing.T) {
 	if !errors.Is(err, discovery.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after cache invalidation, got %v", err)
 	}
+}
+
+func TestRepeatedClose(t *testing.T) {
+	client := newFakeEtcdClient()
+	reg, err := NewEtcdRegistryWithClient(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reg.Close()
+	_ = reg.Close()
+}
+
+func TestConcurrentRegisterDeregisterClose(t *testing.T) {
+	reg, err := NewEtcdRegistryWithClient(newFakeEtcdClient())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	ins := &discovery.ServiceInstance{ID: "race", Name: "svc"}
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = reg.Register(context.Background(), ins)
+			_ = reg.Deregister(context.Background(), ins)
+		}()
+	}
+	wg.Add(1)
+	go func() { defer wg.Done(); _ = reg.Close() }()
+	wg.Wait()
+	_ = reg.Close()
 }

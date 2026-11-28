@@ -13,8 +13,8 @@ import (
 
 func ExampleEtcdRegistry() {
 	// Create etcd registry with options
-	registry, err := NewEtcdRegistry([]string{"localhost:2379"}, 
-		WithTTL(60),        // Set TTL to 60 seconds
+	registry, err := NewEtcdRegistry([]string{"localhost:2379"},
+		WithTTL(60),                    // Set TTL to 60 seconds
 		WithBasePath("/gkit/services"), // Set custom base path
 	)
 	if err != nil {

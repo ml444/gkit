@@ -33,6 +33,11 @@ type EtcdRegistry struct {
 	leases     sync.Map
 	closeCh    chan struct{}
 	closeOnce  sync.Once
+	opMu       sync.Mutex
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	closeErr   error
 	keepAlives sync.Map // key -> context.CancelFunc
 }
 
@@ -73,6 +78,10 @@ func NewEtcdRegistryWithClient(client etcdClient, options ...EtcdRegistryOption)
 		option(registry)
 	}
 
+	if registry.serviceTTL <= 0 {
+		return nil, fmt.Errorf("etcd: TTL must be positive")
+	}
+	registry.ctx, registry.cancel = context.WithCancel(context.Background())
 	registry.startWatching()
 	return registry, nil
 }
@@ -108,7 +117,7 @@ func (r *EtcdRegistry) grantAndKeepAlive(ctx context.Context, key string) (clien
 		return 0, fmt.Errorf("failed to create lease: %w", err)
 	}
 
-	kaCtx, cancel := context.WithCancel(context.Background()) // ← 独立生命周期
+	kaCtx, cancel := context.WithCancel(r.ctx)
 	ch, err := r.client.KeepAlive(kaCtx, resp.ID)
 	if err != nil {
 		cancel()
@@ -116,7 +125,10 @@ func (r *EtcdRegistry) grantAndKeepAlive(ctx context.Context, key string) (clien
 		return 0, fmt.Errorf("failed to keepalive: %w", err)
 	}
 	r.keepAlives.Store(key, cancel)
+	r.wg.Add(1)
 	go func(leaseID clientv3.LeaseID) {
+		defer r.wg.Done()
+		defer cancel()
 		for {
 			select {
 			case _, ok := <-ch:
@@ -124,7 +136,7 @@ func (r *EtcdRegistry) grantAndKeepAlive(ctx context.Context, key string) (clien
 					return
 				}
 			case <-kaCtx.Done():
-				return 
+				return
 			case <-r.closeCh:
 				return
 			}
@@ -135,6 +147,14 @@ func (r *EtcdRegistry) grantAndKeepAlive(ctx context.Context, key string) (clien
 }
 
 func (r *EtcdRegistry) Register(ctx context.Context, instance discovery.ServiceInstancer) error {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	if r.ctx.Err() != nil {
+		return discovery.ErrClosed
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer func() { stop(); cancel() }()
 	if instance == nil {
 		return fmt.Errorf("instance cannot be nil")
 	}
@@ -149,7 +169,7 @@ func (r *EtcdRegistry) Register(ctx context.Context, instance discovery.ServiceI
 	if c, ok := r.keepAlives.LoadAndDelete(key); ok {
 		c.(context.CancelFunc)()
 	}
-	
+
 	value, err := marshalInstance(instance)
 	if err != nil {
 		return fmt.Errorf("failed to marshal instance: %w", err)
@@ -162,6 +182,9 @@ func (r *EtcdRegistry) Register(ctx context.Context, instance discovery.ServiceI
 
 	_, err = r.client.Put(ctx, key, string(value), clientv3.WithLease(leaseID))
 	if err != nil {
+		if c, ok := r.keepAlives.LoadAndDelete(key); ok {
+			c.(context.CancelFunc)()
+		}
 		_, _ = r.client.Revoke(ctx, leaseID)
 		return fmt.Errorf("failed to put instance into etcd: %w", err)
 	}
@@ -172,11 +195,22 @@ func (r *EtcdRegistry) Register(ctx context.Context, instance discovery.ServiceI
 }
 
 func (r *EtcdRegistry) Deregister(ctx context.Context, instance discovery.ServiceInstancer) error {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	if r.ctx.Err() != nil {
+		return discovery.ErrClosed
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer func() { stop(); cancel() }()
 	if instance == nil {
 		return fmt.Errorf("instance cannot be nil")
 	}
 
 	key := instanceKey(r.basePath, instance)
+	if c, ok := r.keepAlives.LoadAndDelete(key); ok {
+		c.(context.CancelFunc)()
+	}
 	if leaseVal, ok := r.leases.Load(key); ok {
 		if leaseID, ok := leaseVal.(clientv3.LeaseID); ok {
 			_, _ = r.client.Revoke(ctx, leaseID)
@@ -221,18 +255,24 @@ func (r *EtcdRegistry) GetServiceInstances(ctx context.Context, serviceName stri
 
 func (r *EtcdRegistry) Close() error {
 	r.closeOnce.Do(func() {
+		r.cancel()
 		close(r.closeCh)
+		r.opMu.Lock()
+		defer r.opMu.Unlock()
+		r.keepAlives.Range(func(key, value any) bool { value.(context.CancelFunc)(); r.keepAlives.Delete(key); return true })
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		r.leases.Range(func(key, value any) bool {
+			if id, ok := value.(clientv3.LeaseID); ok {
+				_, _ = r.client.Revoke(ctx, id)
+			}
+			r.leases.Delete(key)
+			return true
+		})
+		r.closeErr = r.client.Close()
+		r.wg.Wait()
 	})
-
-	r.leases.Range(func(key, value any) bool {
-		if leaseID, ok := value.(clientv3.LeaseID); ok {
-			_, _ = r.client.Revoke(context.Background(), leaseID)
-		}
-		r.leases.Delete(key)
-		return true
-	})
-
-	return r.client.Close()
+	return r.closeErr
 }
 
 func (r *EtcdRegistry) invalidateCacheForKey(key string) {
@@ -244,9 +284,11 @@ func (r *EtcdRegistry) invalidateCacheForKey(key string) {
 }
 
 func (r *EtcdRegistry) startWatching() {
-	watchChan := r.client.Watch(context.Background(), r.basePath, clientv3.WithPrefix())
+	watchChan := r.client.Watch(r.ctx, r.basePath, clientv3.WithPrefix())
 
+	r.wg.Add(1)
 	go func() {
+		defer r.wg.Done()
 		for {
 			select {
 			case <-r.closeCh:
@@ -254,11 +296,11 @@ func (r *EtcdRegistry) startWatching() {
 			case resp, ok := <-watchChan:
 				if !ok {
 					select {
-					case <- time.After(100*time.Millisecond): // TODO: 指数退避 + jitter。
-					case <- r.closeCh:
+					case <-time.After(100 * time.Millisecond): // TODO: 指数退避 + jitter。
+					case <-r.closeCh:
 						return
 					}
-					watchChan = r.client.Watch(context.Background(), r.basePath, clientv3.WithPrefix())
+					watchChan = r.client.Watch(r.ctx, r.basePath, clientv3.WithPrefix())
 					continue
 				}
 				for _, event := range resp.Events {
