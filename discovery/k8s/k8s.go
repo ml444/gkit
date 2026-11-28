@@ -23,13 +23,13 @@ var _ discovery.ServiceRegistry = (*K8sRegistry)(nil)
 // K8sRegistry implements discovery.ServiceRegistry using Kubernetes API
 // 基于Kubernetes API的服务注册发现实现
 type K8sRegistry struct {
-	clientset       *kubernetes.Clientset
+	clientset       kubernetes.Interface
 	namespace       string
 	informerFactory informers.SharedInformerFactory
 	mu              sync.RWMutex
 	services        map[string][]discovery.ServiceInstancer
 	stopCh          chan struct{}
-	
+	closeOnce       sync.Once
 }
 
 // K8sRegistryOption is option for K8sRegistry
@@ -68,10 +68,10 @@ func NewK8sRegistry(options ...K8sRegistryOption) (*K8sRegistry, error) {
 
 // NewK8sRegistryWithClientset creates a K8sRegistry with an existing clientset.
 func NewK8sRegistryWithClientset(clientset kubernetes.Interface, options ...K8sRegistryOption) (*K8sRegistry, error) {
-	cs, ok := clientset.(*kubernetes.Clientset)
-	if !ok {
-		return nil, fmt.Errorf("clientset must be *kubernetes.Clientset")
+	if clientset == nil {
+		return nil, fmt.Errorf("nil clientset")
 	}
+	cs := clientset
 
 	registry := &K8sRegistry{
 		clientset: cs,
@@ -307,6 +307,13 @@ func (r *K8sRegistry) GetServiceInstances(ctx context.Context, serviceName strin
 }
 
 func (r *K8sRegistry) Close() error {
-	close(r.stopCh)
+	r.closeOnce.Do(func() {
+		if r.stopCh != nil {
+			close(r.stopCh)
+		}
+		if r.informerFactory != nil {
+			r.informerFactory.Shutdown()
+		}
+	})
 	return nil
 }

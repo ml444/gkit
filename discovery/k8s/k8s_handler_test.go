@@ -120,3 +120,9 @@ func TestK8sRegistry_RegisterDeregisterLocalCache(t *testing.T) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 }
+
+func TestRepeatedClose(t *testing.T) {
+	r := &K8sRegistry{stopCh: make(chan struct{})}
+	_ = r.Close()
+	_ = r.Close()
+}
