@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,4 +83,56 @@ func TestRedisRegistry_CloseStopsBackgroundWorker(t *testing.T) {
 	if err := reg.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
+}
+
+func TestDeregisterWithoutCacheStopsRenewal(t *testing.T) {
+	reg, mr := setupRedisRegistry(t, 1)
+	defer mr.Close()
+	defer reg.Close()
+	ins := &discovery.ServiceInstance{ID: "no-cache", Name: "svc"}
+	if err := reg.Register(context.Background(), ins); err != nil {
+		t.Fatal(err)
+	}
+	key := reg.getInstanceKey("svc", "no-cache")
+	v, _ := reg.renewals.Load(key)
+	worker := v.(*renewal)
+	if err := reg.Deregister(context.Background(), ins); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-worker.done:
+	default:
+		t.Fatal("renewal did not stop")
+	}
+	if mr.Exists(key) {
+		t.Fatal("instance remains")
+	}
+	if err := reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(context.Background(), ins); !errors.Is(err, discovery.ErrClosed) {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentRegisterDeregisterClose(t *testing.T) {
+	reg, mr := setupRedisRegistry(t, 1)
+	defer mr.Close()
+	var wg sync.WaitGroup
+	ins := &discovery.ServiceInstance{ID: "race", Name: "svc"}
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = reg.Register(context.Background(), ins)
+			_ = reg.Deregister(context.Background(), ins)
+		}()
+	}
+	wg.Add(1)
+	go func() { defer wg.Done(); _ = reg.Close() }()
+	wg.Wait()
+	_ = reg.Close()
 }

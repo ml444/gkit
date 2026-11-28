@@ -23,6 +23,10 @@ type RedisRegistry struct {
 	closeOnce  sync.Once
 	wg         sync.WaitGroup
 	renewals   sync.Map
+	opMu       sync.Mutex
+	ctx        context.Context
+	cancel     context.CancelFunc
+	closeErr   error
 }
 
 type RedisRegistryOption func(*RedisRegistry)
@@ -63,12 +67,17 @@ func newRedisRegistry(options ...RedisRegistryOption) (*RedisRegistry, error) {
 		option(registry)
 	}
 
+	if registry.serviceTTL <= 0 || registry.serviceTTL > int64((1<<63-1)/time.Second) {
+		return nil, fmt.Errorf("redis: TTL must be positive and fit time.Duration")
+	}
+	registry.ctx, registry.cancel = context.WithCancel(context.Background())
 	if registry.client == nil {
 		registry.client = redis.NewClient(&redis.Options{Addr: registry.addr})
 	}
 
 	ctx := context.Background()
 	if err := registry.client.Ping(ctx).Err(); err != nil {
+		registry.cancel()
 		return nil, fmt.Errorf("failed to connect to redis: %w", err)
 	}
 
@@ -116,131 +125,111 @@ func (r *RedisRegistry) getInstanceKey(serviceName, instanceID string) string {
 }
 
 // Register registers a service instance
+type renewal struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (r *RedisRegistry) stopRenew(key string) {
+	if v, ok := r.renewals.LoadAndDelete(key); ok {
+		w := v.(*renewal)
+		w.cancel()
+		<-w.done
+	}
+}
+func (r *RedisRegistry) operation(ctx context.Context) (context.Context, func()) {
+	c, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(r.ctx, cancel)
+	return c, func() { stop(); cancel() }
+}
 func (r *RedisRegistry) Register(ctx context.Context, instance discovery.ServiceInstancer) error {
 	if instance == nil {
 		return fmt.Errorf("instance cannot be nil")
 	}
-
-	instanceData, err := marshalInstance(instance)
-	if err != nil {
-		return fmt.Errorf("failed to marshal instance: %w", err)
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	if r.ctx.Err() != nil {
+		return discovery.ErrClosed
 	}
-
-	// Store instance with TTL
-	instanceKey := r.getInstanceKey(instance.GetName(), instance.GetID())
-	err = r.client.Set(ctx, instanceKey, instanceData, time.Duration(r.serviceTTL)*time.Second).Err()
+	ctx, cancel := r.operation(ctx)
+	defer cancel()
+	data, err := marshalInstance(instance)
 	if err != nil {
-		return fmt.Errorf("failed to store instance: %v", err)
+		return err
 	}
-
-	// Add instance ID to service set
-	serviceKey := r.getServiceKey(instance.GetName())
-	err = r.client.SAdd(ctx, serviceKey, instance.GetID()).Err()
-	if err != nil {
-		// Clean up if adding to set fails
-		r.client.Del(ctx, instanceKey)
-		return fmt.Errorf("failed to add instance to service set: %v", err)
+	key := r.getInstanceKey(instance.GetName(), instance.GetID())
+	r.stopRenew(key)
+	if err = r.client.Set(ctx, key, data, time.Duration(r.serviceTTL)*time.Second).Err(); err != nil {
+		return fmt.Errorf("store instance: %w", err)
 	}
-
-	// Update service map
-	// services, _ := r.serviceMap.LoadOrStore(instance.GetName(), make([]discovery.ServiceInstancer, 0))
-	// // Create a copy of the slice to avoid race conditions TODO: 非原子，并发丢实例
-	// instances := services.([]discovery.ServiceInstancer)
-	// newInstances := make([]discovery.ServiceInstancer, len(instances)+1)
-	// copy(newInstances, instances)
-	// newInstances[len(instances)] = instance
-	// r.serviceMap.Store(instance.GetName(), newInstances)
-	r.startRenew(instanceKey, instanceData)
+	if err = r.client.SAdd(ctx, r.getServiceKey(instance.GetName()), instance.GetID()).Err(); err != nil {
+		cleanup, c := context.WithTimeout(r.ctx, 5*time.Second)
+		defer c()
+		_ = r.client.Del(cleanup, key).Err()
+		return fmt.Errorf("add instance: %w", err)
+	}
+	r.serviceMap.Delete(instance.GetName())
+	r.startRenew(key, data)
 	return nil
 }
-
-func (r *RedisRegistry) startRenew(instanceKey string, data []byte) {
-	if old, ok := r.renewals.Load(instanceKey); ok { // 幂等：重复注册先停旧续期
-		old.(context.CancelFunc)()
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	r.renewals.Store(instanceKey, cancel)
+func (r *RedisRegistry) startRenew(key string, data []byte) {
+	ctx, cancel := context.WithCancel(r.ctx)
+	w := &renewal{cancel: cancel, done: make(chan struct{})}
+	r.renewals.Store(key, w)
 	ttl := time.Duration(r.serviceTTL) * time.Second
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		t := time.NewTicker(ttl / 2)
-		defer t.Stop()
+		defer close(w.done)
+		ticker := time.NewTicker(ttl / 2)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-r.closeCh:
-				return
-			case <-t.C:
-				// 续期：重写 key 刷新 TTL（保持数据最新）
-				_ = r.client.Set(context.Background(), instanceKey, data, ttl).Err()
+			case <-ticker.C:
+				call, c := context.WithTimeout(ctx, 5*time.Second)
+				_ = r.client.Set(call, key, data, ttl).Err()
+				c()
 			}
 		}
 	}()
 }
-
-// Deregister deregisters a service instance
 func (r *RedisRegistry) Deregister(ctx context.Context, instance discovery.ServiceInstancer) error {
 	if instance == nil {
 		return fmt.Errorf("instance cannot be nil")
 	}
-
-	// Remove instance from service set
-	serviceKey := r.getServiceKey(instance.GetName())
-	removed, err := r.client.SRem(ctx, serviceKey, instance.GetID()).Result()
-	if err != nil {
-		return fmt.Errorf("failed to remove instance from service set: %v", err)
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	if r.ctx.Err() != nil {
+		return discovery.ErrClosed
 	}
-
-	// If instance was not in the set, return not found
+	ctx, cancel := r.operation(ctx)
+	defer cancel()
+	key := r.getInstanceKey(instance.GetName(), instance.GetID())
+	r.stopRenew(key)
+	r.serviceMap.Delete(instance.GetName())
+	removed, err := r.client.SRem(ctx, r.getServiceKey(instance.GetName()), instance.GetID()).Result()
+	if err != nil {
+		return fmt.Errorf("remove member: %w", err)
+	}
+	if err = r.client.Del(ctx, key).Err(); err != nil {
+		return fmt.Errorf("delete instance: %w", err)
+	}
 	if removed == 0 {
 		return discovery.ErrNotFound
-	}
-
-	// Delete instance data
-	instanceKey := r.getInstanceKey(instance.GetName(), instance.GetID())
-	r.client.Del(ctx, instanceKey)
-
-	// Check if service set is empty
-	count, err := r.client.SCard(ctx, serviceKey).Result()
-	if err != nil {
-		return fmt.Errorf("failed to check service set count: %v", err)
-	}
-
-	// Delete service set if empty
-	if count == 0 {
-		r.client.Del(ctx, serviceKey)
-	}
-
-	// Update service map
-	services, ok := r.serviceMap.Load(instance.GetName())
-	if !ok {
-		return discovery.ErrNotFound
-	}
-
-	instances := services.([]discovery.ServiceInstancer)
-	newInstances := make([]discovery.ServiceInstancer, 0, len(instances))
-
-	for _, ins := range instances {
-		if ins.GetID() != instance.GetID() {
-			newInstances = append(newInstances, ins)
-		}
-	}
-
-	if len(newInstances) == 0 {
-		r.serviceMap.Delete(instance.GetName())
-	} else {
-		r.serviceMap.Store(instance.GetName(), newInstances)
-	}
-	if c, ok := r.renewals.LoadAndDelete(instanceKey); ok {
-		c.(context.CancelFunc)()
 	}
 	return nil
 }
 
 // GetServiceInstances gets all instances of a service
 func (r *RedisRegistry) GetServiceInstances(ctx context.Context, serviceName string) ([]discovery.ServiceInstancer, error) {
+	if r.ctx.Err() != nil {
+		return nil, discovery.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Try to get from local cache first
 	services, ok := r.serviceMap.Load(serviceName)
 	if ok {
@@ -329,21 +318,21 @@ func (r *RedisRegistry) refreshAllServices() {
 		// from Redis; otherwise the refresh is a no-op (cache hit) and expired
 		// instances are never evicted.
 		r.serviceMap.Delete(serviceName)
-		_, _ = r.GetServiceInstances(context.Background(), serviceName)
+		_, _ = r.GetServiceInstances(r.ctx, serviceName)
 		return true
 	})
 }
 
 // Close closes the registry
 func (r *RedisRegistry) Close() error {
-	var err error
 	r.closeOnce.Do(func() {
-		// Signal goroutines to stop
+		r.cancel()
+		r.opMu.Lock()
+		defer r.opMu.Unlock()
 		close(r.closeCh)
-		// Wait for goroutines to finish
+		r.renewals.Range(func(key, value any) bool { r.stopRenew(key.(string)); return true })
 		r.wg.Wait()
-		// Close the client connection
-		err = r.client.Close()
+		r.closeErr = r.client.Close()
 	})
-	return err
+	return r.closeErr
 }

@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/ml444/gkit/discovery"
+	"github.com/redis/go-redis/v9"
 )
 
 // ExampleRedisRegistry shows how to use RedisRegistry
@@ -15,7 +15,7 @@ import (
 func ExampleRedisRegistry() {
 	// Create redis registry with options
 	registry, err := NewRedisRegistry(
-		WithTTL(60),        // Set TTL to 60 seconds
+		WithTTL(60),                 // Set TTL to 60 seconds
 		WithPrefix("gkit:services"), // Set custom prefix
 	)
 	if err != nil {
