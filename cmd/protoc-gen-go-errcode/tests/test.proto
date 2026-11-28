@@ -7,11 +7,6 @@ option go_package = "github.com/base/sms";
 import "err/err.proto";
 
 enum ErrCode {
-    option (err.default_status) = 200;
-    option (err.default_errcode) = 12000;
-    option (err.default_message) = "success";
-    option (err.default_polyglot) = "zh=成功";
-    option (err.default_polyglot) = "en=success";
 
     Success = 0;
     ErrInvalidParam = 12000 [(err.detail).status=400,(err.detail).message="非法参数"];
