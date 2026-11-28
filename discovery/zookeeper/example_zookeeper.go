@@ -13,8 +13,8 @@ import (
 
 func ExampleZookeeperRegistry() {
 	// Create zookeeper registry with options
-	registry, err := NewZookeeperRegistry([]string{"localhost:2181"}, 
-		WithTTL(60),        // Set TTL to 60 seconds
+	registry, err := NewZookeeperRegistry([]string{"localhost:2181"},
+		WithTTL(60),                    // Set TTL to 60 seconds
 		WithBasePath("/gkit/services"), // Set custom base path
 	)
 	if err != nil {

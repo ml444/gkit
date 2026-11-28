@@ -6,14 +6,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-zookeeper/zk"
 	"github.com/ml444/gkit/discovery"
 )
 
 type fakeZKNode struct {
-	data     []byte
-	children map[string]*fakeZKNode
+	data      []byte
+	children  map[string]*fakeZKNode
 	ephemeral bool
 }
 
@@ -194,4 +195,71 @@ func TestZookeeperRegistry_RegisterDeregisterSamePath(t *testing.T) {
 	if err := reg.Deregister(context.Background(), ins); err != nil {
 		t.Fatalf("deregister should use same path as register: %v", err)
 	}
+}
+
+func TestRepeatedClose(t *testing.T) {
+	conn := newFakeZKConn()
+	reg, err := NewZookeeperRegistryWithConn(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reg.Close()
+	_ = reg.Close()
+}
+
+func TestConcurrentRegisterDeregisterClose(t *testing.T) {
+	reg, err := NewZookeeperRegistryWithConn(newFakeZKConn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	ins := &discovery.ServiceInstance{ID: "race", Name: "svc"}
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = reg.Register(context.Background(), ins)
+			_ = reg.Deregister(context.Background(), ins)
+		}()
+	}
+	wg.Add(1)
+	go func() { defer wg.Done(); _ = reg.Close() }()
+	wg.Wait()
+	_ = reg.Close()
+}
+
+type reviewBlockingZK struct {
+	*fakeZKConn
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (c *reviewBlockingZK) Create(path string, data []byte, flags int32, acl []zk.ACL) (string, error) {
+	if flags == zk.FlagEphemeral {
+		close(c.entered)
+		<-c.release
+	}
+	return c.fakeZKConn.Create(path, data, flags, acl)
+}
+func (c *reviewBlockingZK) Close() { c.once.Do(func() { close(c.release) }) }
+func TestRegressionCloseBlockedRegister(t *testing.T) {
+	c := &reviewBlockingZK{fakeZKConn: newFakeZKConn(), entered: make(chan struct{}), release: make(chan struct{})}
+	r, _ := NewZookeeperRegistryWithConn(c)
+	registered := make(chan error, 1)
+	go func() {
+		registered <- r.Register(context.Background(), &discovery.ServiceInstance{ID: "1", Name: "svc"})
+	}()
+	<-c.entered
+	done := make(chan error, 1)
+	go func() { done <- r.Close() }()
+	select {
+	case <-done:
+		<-registered
+		return
+	case <-time.After(time.Second):
+		t.Error("Close cannot close client because Register holds opMu")
+	}
+	c.Close()
+	<-registered
+	<-done
 }

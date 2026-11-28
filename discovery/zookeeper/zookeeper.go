@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-zookeeper/zk"
@@ -31,6 +32,9 @@ type ZookeeperRegistry struct {
 	services   map[string][]discovery.ServiceInstancer
 	closeCh    chan struct{}
 	wg         sync.WaitGroup
+	closeOnce  sync.Once
+	opMu       sync.Mutex
+	closed     atomic.Bool
 }
 
 type ZookeeperRegistryOption func(*ZookeeperRegistry)
@@ -160,6 +164,11 @@ func (r *ZookeeperRegistry) removeLocal(serviceName, instanceID string) error {
 }
 
 func (r *ZookeeperRegistry) Register(ctx context.Context, instance discovery.ServiceInstancer) error {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	if r.closed.Load() {
+		return discovery.ErrClosed
+	}
 	if instance == nil {
 		return fmt.Errorf("instance cannot be nil")
 	}
@@ -177,12 +186,20 @@ func (r *ZookeeperRegistry) Register(ctx context.Context, instance discovery.Ser
 	if _, err = r.client.Create(r.instancePath(instance), instanceData, zk.FlagEphemeral, zk.WorldACL(zk.PermAll)); err != nil {
 		return fmt.Errorf("failed to create instance node: %w", err)
 	}
+	if r.closed.Load() {
+		return discovery.ErrClosed
+	}
 
 	r.upsertLocal(instance)
 	return nil
 }
 
 func (r *ZookeeperRegistry) Deregister(ctx context.Context, instance discovery.ServiceInstancer) error {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	if r.closed.Load() {
+		return discovery.ErrClosed
+	}
 	if instance == nil {
 		return fmt.Errorf("instance cannot be nil")
 	}
@@ -278,8 +295,14 @@ func (r *ZookeeperRegistry) refreshAllServices() {
 }
 
 func (r *ZookeeperRegistry) Close() error {
-	close(r.closeCh)
-	r.wg.Wait()
-	r.client.Close()
+	r.closeOnce.Do(func() {
+		r.closed.Store(true)
+		close(r.closeCh)
+		// Close must be able to interrupt an in-flight SDK call that owns opMu.
+		r.client.Close()
+		r.opMu.Lock()
+		r.opMu.Unlock()
+		r.wg.Wait()
+	})
 	return nil
 }
