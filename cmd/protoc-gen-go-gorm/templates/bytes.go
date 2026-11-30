@@ -9,14 +9,14 @@ var BytesImports = []string{
 }
 
 const BytesUtils = `
-func bytesMarshal(x interface{}) ([]byte, error) {
+func {{ Helper "bytesMarshal" }}(x interface{}) ([]byte, error) {
 	if m, ok := x.(proto.Message); ok {
 		return proto.Marshal(m)
 	} 
 	return json.Marshal(x)
 }
 
-func bytesUnmarshal(buf []byte, x interface{}) error {
+func {{ Helper "bytesUnmarshal" }}(buf []byte, x interface{}) error {
 	if m, ok := x.(proto.Message); ok {
 		return proto.Unmarshal(buf, m)
 	} 
@@ -29,7 +29,7 @@ const BytesTmpl = `
 func (x *{{ .SerializerTypeName }}) Scan(src interface{}) error {
 	switch buf := src.(type) {
 	case []byte:
-		return bytesUnmarshal(buf, x)
+		return {{ Helper "bytesUnmarshal" }}(buf, x)
 	default:
 		return fmt.Errorf("{{ .SerializerTypeName }} unsupported type [%s] to scan", buf)
 	}
@@ -37,9 +37,9 @@ func (x *{{ .SerializerTypeName }}) Scan(src interface{}) error {
 
 func (x {{ if .PointerValue }}*{{ end }}{{ .SerializerTypeName }}) Value() (driver.Value, error) {
 	{{ if .PointerValue }}
- if x == nil { return nil,nil };b, err := bytesMarshal(x)
+ if x == nil { return nil,nil };b, err := {{ Helper "bytesMarshal" }}(x)
  {{ else }}
- b, err := bytesMarshal(&x)
+ b, err := {{ Helper "bytesMarshal" }}(&x)
  {{ end }}
 	return b, err
 }
@@ -50,6 +50,7 @@ var SpecialBytesImports = []string{
 	"fmt",
 	"encoding/json",
 	"database/sql/driver",
+	"google.golang.org/protobuf/proto",
 }
 
 const SpecialBytesTmpl = `
@@ -58,14 +59,14 @@ type {{ .SerializerTypeName }} {{ .FieldType }}
 func (x *{{ .SerializerTypeName }}) Scan(src interface{}) error {
 	switch buf := src.(type) {
 	case []byte:
-		return bytesUnmarshal(buf, &x)
+		return {{ Helper "bytesUnmarshal" }}(buf, &x)
 	default:
 		return fmt.Errorf("{{ .SerializerTypeName }} unsupported type [%s] to scan", buf)
 	}
 }
 
 func (x {{ .SerializerTypeName }}) Value() (driver.Value, error) {
-	b, err := bytesMarshal(&x)
+	b, err := {{ Helper "bytesMarshal" }}(&x)
 	return b, err
 }
 {{ end }}

@@ -12,12 +12,12 @@ var DateImports = []string{
 
 const DateUtils = `
 const (
-	DateTime   = "2006-01-02 15:04:05"
-	DateOnly   = "2006-01-02"
-	TimeOnly   = "15:04:05"
+	{{ Helper "DateTime" }} = "2006-01-02 15:04:05"
+	{{ Helper "DateOnly" }} = "2006-01-02"
+	{{ Helper "TimeOnly" }} = "15:04:05"
 )
 
-func scanDatetime(dt interface{}, t time.Time, layout string) (d interface{}, err error) {
+func {{ Helper "scanDatetime" }}(dt interface{}, t time.Time, layout string) (d interface{}, err error) {
 	switch dt.(type) {
 	case string:
 		d = t.Format(layout)
@@ -47,7 +47,7 @@ func scanDatetime(dt interface{}, t time.Time, layout string) (d interface{}, er
 	return
 }
 
-func valueToTime(dt interface{}, layout string) (t time.Time, err error) {
+func {{ Helper "valueToTime" }}(dt interface{}, layout string) (t time.Time, err error) {
 	switch d := dt.(type) {
 	case string:
 		return time.Parse(layout, d)
@@ -83,11 +83,11 @@ func (dt *{{ .SerializerTypeName }}) Scan(value interface{}) (err error) {
 	}
 	var realTyp {{ .FieldType }}
 	{{ if eq .SerializerName "date" }}
-	val, err := scanDatetime(realTyp, nullTime.Time, DateOnly)
+	val, err := {{ Helper "scanDatetime" }}(realTyp, nullTime.Time, {{ Helper "DateOnly" }})
 	{{ else if eq .SerializerName "time" -}}
-	val, err := scanDatetime(realTyp, nullTime.Time, TimeOnly)
+	val, err := {{ Helper "scanDatetime" }}(realTyp, nullTime.Time, {{ Helper "TimeOnly" }})
 	{{ else -}}
-	val, err := scanDatetime(realTyp, nullTime.Time, DateTime)
+	val, err := {{ Helper "scanDatetime" }}(realTyp, nullTime.Time, {{ Helper "DateTime" }})
 	{{ end -}}
 	if err != nil {
 		return fmt.Errorf("scan {{ .SerializerTypeName }} error: %w", err)
@@ -98,11 +98,11 @@ func (dt *{{ .SerializerTypeName }}) Scan(value interface{}) (err error) {
 
 func (dt {{ .SerializerTypeName }}) Value() (driver.Value, error) {
 	{{- if eq .SerializerName "date" -}}
-	t, err := valueToTime({{ .FieldType }}(dt), DateOnly)
+	t, err := {{ Helper "valueToTime" }}({{ .FieldType }}(dt), {{ Helper "DateOnly" }})
 	{{ else if eq .SerializerName "time" -}}
-	t, err := valueToTime({{ .FieldType }}(dt), TimeOnly)
+	t, err := {{ Helper "valueToTime" }}({{ .FieldType }}(dt), {{ Helper "TimeOnly" }})
 	{{ else -}}
-	t, err := valueToTime({{ .FieldType }}(dt), DateTime)
+	t, err := {{ Helper "valueToTime" }}({{ .FieldType }}(dt), {{ Helper "DateTime" }})
 	{{ end -}}
 	if err != nil {
 		return nil, fmt.Errorf("value {{ .SerializerTypeName }} error: %w", err)

@@ -22,14 +22,14 @@ import (
 	"github.com/ml444/gkit/dbx"
 )
 
-func bytesMarshal(x interface{}) ([]byte, error) {
+func _File_user_proto_orm_bytesMarshal(x interface{}) ([]byte, error) {
 	if m, ok := x.(proto.Message); ok {
 		return proto.Marshal(m)
 	}
 	return json.Marshal(x)
 }
 
-func bytesUnmarshal(buf []byte, x interface{}) error {
+func _File_user_proto_orm_bytesUnmarshal(buf []byte, x interface{}) error {
 	if m, ok := x.(proto.Message); ok {
 		return proto.Unmarshal(buf, m)
 	}
@@ -37,12 +37,12 @@ func bytesUnmarshal(buf []byte, x interface{}) error {
 }
 
 const (
-	DateTime = "2006-01-02 15:04:05"
-	DateOnly = "2006-01-02"
-	TimeOnly = "15:04:05"
+	_File_user_proto_orm_DateTime = "2006-01-02 15:04:05"
+	_File_user_proto_orm_DateOnly = "2006-01-02"
+	_File_user_proto_orm_TimeOnly = "15:04:05"
 )
 
-func scanDatetime(dt interface{}, t time.Time, layout string) (d interface{}, err error) {
+func _File_user_proto_orm_scanDatetime(dt interface{}, t time.Time, layout string) (d interface{}, err error) {
 	switch dt.(type) {
 	case string:
 		d = t.Format(layout)
@@ -72,7 +72,7 @@ func scanDatetime(dt interface{}, t time.Time, layout string) (d interface{}, er
 	return
 }
 
-func valueToTime(dt interface{}, layout string) (t time.Time, err error) {
+func _File_user_proto_orm_valueToTime(dt interface{}, layout string) (t time.Time, err error) {
 	switch d := dt.(type) {
 	case string:
 		return time.Parse(layout, d)
@@ -356,7 +356,7 @@ func (dt *User_CreatedAt) Scan(value interface{}) (err error) {
 	}
 	var realTyp uint32
 
-	val, err := scanDatetime(realTyp, nullTime.Time, DateOnly)
+	val, err := _File_user_proto_orm_scanDatetime(realTyp, nullTime.Time, _File_user_proto_orm_DateOnly)
 	if err != nil {
 		return fmt.Errorf("scan User_CreatedAt error: %w", err)
 	}
@@ -365,7 +365,7 @@ func (dt *User_CreatedAt) Scan(value interface{}) (err error) {
 }
 
 func (dt User_CreatedAt) Value() (driver.Value, error) {
-	t, err := valueToTime(uint32(dt), DateOnly)
+	t, err := _File_user_proto_orm_valueToTime(uint32(dt), _File_user_proto_orm_DateOnly)
 	if err != nil {
 		return nil, fmt.Errorf("value User_CreatedAt error: %w", err)
 	}
@@ -382,7 +382,7 @@ func (dt *User_UpdatedAt) Scan(value interface{}) (err error) {
 		return err
 	}
 	var realTyp uint32
-	val, err := scanDatetime(realTyp, nullTime.Time, TimeOnly)
+	val, err := _File_user_proto_orm_scanDatetime(realTyp, nullTime.Time, _File_user_proto_orm_TimeOnly)
 	if err != nil {
 		return fmt.Errorf("scan User_UpdatedAt error: %w", err)
 	}
@@ -391,7 +391,7 @@ func (dt *User_UpdatedAt) Scan(value interface{}) (err error) {
 }
 
 func (dt User_UpdatedAt) Value() (driver.Value, error) {
-	t, err := valueToTime(uint32(dt), TimeOnly)
+	t, err := _File_user_proto_orm_valueToTime(uint32(dt), _File_user_proto_orm_TimeOnly)
 	if err != nil {
 		return nil, fmt.Errorf("value User_UpdatedAt error: %w", err)
 	}
@@ -408,7 +408,7 @@ func (dt *User_DeletedAt) Scan(value interface{}) (err error) {
 		return err
 	}
 	var realTyp uint32
-	val, err := scanDatetime(realTyp, nullTime.Time, DateTime)
+	val, err := _File_user_proto_orm_scanDatetime(realTyp, nullTime.Time, _File_user_proto_orm_DateTime)
 	if err != nil {
 		return fmt.Errorf("scan User_DeletedAt error: %w", err)
 	}
@@ -417,7 +417,7 @@ func (dt *User_DeletedAt) Scan(value interface{}) (err error) {
 }
 
 func (dt User_DeletedAt) Value() (driver.Value, error) {
-	t, err := valueToTime(uint32(dt), DateTime)
+	t, err := _File_user_proto_orm_valueToTime(uint32(dt), _File_user_proto_orm_DateTime)
 	if err != nil {
 		return nil, fmt.Errorf("value User_DeletedAt error: %w", err)
 	}
@@ -458,7 +458,7 @@ func (x *UserInfo) Value() (driver.Value, error) {
 func (x *User_DetailBlob) Scan(src interface{}) error {
 	switch buf := src.(type) {
 	case []byte:
-		return bytesUnmarshal(buf, x)
+		return _File_user_proto_orm_bytesUnmarshal(buf, x)
 	default:
 		return fmt.Errorf("User_DetailBlob unsupported type [%s] to scan", buf)
 	}
@@ -469,7 +469,7 @@ func (x *User_DetailBlob) Value() (driver.Value, error) {
 	if x == nil {
 		return nil, nil
 	}
-	b, err := bytesMarshal(x)
+	b, err := _File_user_proto_orm_bytesMarshal(x)
 
 	return b, err
 }
@@ -479,14 +479,14 @@ type User_Avatar []byte
 func (x *User_Avatar) Scan(src interface{}) error {
 	switch buf := src.(type) {
 	case []byte:
-		return bytesUnmarshal(buf, &x)
+		return _File_user_proto_orm_bytesUnmarshal(buf, &x)
 	default:
 		return fmt.Errorf("User_Avatar unsupported type [%s] to scan", buf)
 	}
 }
 
 func (x User_Avatar) Value() (driver.Value, error) {
-	b, err := bytesMarshal(&x)
+	b, err := _File_user_proto_orm_bytesMarshal(&x)
 	return b, err
 }
 

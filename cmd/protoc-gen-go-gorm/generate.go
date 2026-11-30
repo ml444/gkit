@@ -95,6 +95,13 @@ func genContent(file *protogen.File, g *protogen.GeneratedFile, fieldFuncs map[s
 	if err != nil {
 		return err
 	}
+	// Use the full proto path (as encoded by protogen) so files generated in
+	// separate protoc invocations can coexist in the same Go package.
+	tmpl.Funcs(template.FuncMap{
+		"Helper": func(name string) string {
+			return "_" + file.GoDescriptorIdent.GoName + "_orm_" + name
+		},
+	})
 	execTmpl = tmpl
 
 	var messages []*orm.MessageDesc
@@ -125,6 +132,17 @@ func genContent(file *protogen.File, g *protogen.GeneratedFile, fieldFuncs map[s
 	importMap["fmt"] = true
 	imports := sortedKeys(importMap)
 	commons := sortedCommons(commonMap)
+	for i, common := range commons {
+		commonTmpl, err := tmpl.New(fmt.Sprintf("common_%d", i)).Parse(common)
+		if err != nil {
+			return err
+		}
+		var rendered bytes.Buffer
+		if err := commonTmpl.Execute(&rendered, nil); err != nil {
+			return err
+		}
+		commons[i] = rendered.String()
+	}
 	fd := &orm.FileDesc{
 		PackageName: string(file.GoPackageName),
 		Imports:     imports,
@@ -342,6 +360,7 @@ func parseMessages(g *protogen.GeneratedFile, messages []*protogen.Message, fiel
 					imports = templates.SpecialJsonImports
 					sd.Tmpl = templates.SpecialJsonTmpl
 				} else if field.Desc.Kind() == protoreflect.BytesKind {
+					msgDesc.UtilMap["bytesMarshal"] = templates.BytesUtils
 					sd.SerializerName = "special_bytes"
 					imports = templates.SpecialBytesImports
 					sd.Tmpl = templates.SpecialBytesTmpl
