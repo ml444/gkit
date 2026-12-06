@@ -55,7 +55,7 @@ func parseConfigValue(s string, t reflect.Type) (reflect.Value, error) {
 	}
 	switch t.Kind() {
 	case reflect.String:
-		v.SetString(s)
+		v.SetString(strings.TrimSpace(s))
 	case reflect.Bool:
 		x, err := strconv.ParseBool(s)
 		if err != nil {

@@ -6,7 +6,7 @@ config模块用于从命令行、环境变量、配置文件中读取配置信�
 其读取配置文件的优先级为：`命令行（显式输入，包含零值） > 环境变量 > 配置文件 > 命令行默认值(Tag非零默认值) > 环境变量默认值(Tag非零默认值) > 字段零值`
 。
 如果命令行显式设置了零值，该零值仍然优先于环境变量。
-零值的优先级虽然最低但提供了最低的保障（防止nil)，即如果配置文件中没有配置，且命令行和环境变量中也没有配置，则使用字段的零值。
+零值的优先级虽然最低但提供了最低的保障（防止nil），即如果配置文件中没有配置，且命令行和环境变量中也没有配置，则使用字段的零值。
 默认情况下，config设置的结构体必须时可导出的，非导出的字段将会被忽略，且所有未被设置默认值的字段(包括嵌套结构体)。
 都会初始化为零值，防止nil的出现。
 
@@ -41,7 +41,7 @@ type DBConfig struct {
 	Host     string `env:"name=GKIT_CONFIG_DB_HOST;default=localhost"`
 	Username string `env:"name=GKIT_CONFIG_DB_USERNAME;default=root"`
 	Port     int    `env:"name=GKIT_CONFIG_DB_PORT;default=3306"`
-	Password string `env:"name=GKIT_CONFIG_DB_PASSWORD;default=root"`
+	Password string `env:"name=GKIT_CONFIG_DB_PASSWORD;default=root" sensitive:"true"`
 }
 
 func main() {

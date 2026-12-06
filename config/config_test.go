@@ -505,16 +505,17 @@ func TestTypedConfigAndNegativeFlags(t *testing.T) {
 	type count int32
 	type cfg struct {
 		Timeout *time.Duration  `env:"GKIT_TEST_DURATION;default=2s" flag:"timeout"`
+		Expires time.Duration   `flag:"expires"`
 		Count   count           `env:"GKIT_TEST_COUNT;default=7" flag:"count"`
 		Name    *string         `env:"GKIT_TEST_NAME;default=default"`
 		Values  map[string]*int `env:"GKIT_TEST_VALUES;default=x:12"`
 	}
 	t.Setenv("GKIT_TEST_NAME", "environment")
 	c := cfg{}
-	if err := InitConfig(&c, WithArgs([]string{"--timeout", "-3s", "--count", "-4"}), WithFlagSet(flag.NewFlagSet("test", flag.ContinueOnError))); err != nil {
+	if err := InitConfig(&c, WithArgs([]string{"--timeout", "-3s", "--expires", "-5s", "--count", "-4"}), WithFlagSet(flag.NewFlagSet("test", flag.ContinueOnError))); err != nil {
 		t.Fatal(err)
 	}
-	if *c.Timeout != -3*time.Second || c.Count != -4 || *c.Name != "environment" || *c.Values["x"] != 12 {
+	if *c.Timeout != -3*time.Second || c.Expires != -5*time.Second || c.Count != -4 || *c.Name != "environment" || *c.Values["x"] != 12 {
 		t.Fatalf("unexpected config: %+v", c)
 	}
 	if err := InitConfig(&cfg{}, WithArgs([]string{"--count", "99999999999"})); err == nil {

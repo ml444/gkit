@@ -49,11 +49,14 @@ func parseFieldTagWithEnv(field reflect.StructField, v reflect.Value, mValue *Va
 		}
 		name, defaultStr = opts.name, opts.defaultStr
 	}
-	if name == "" && prefix != "" {
-		name = prefix + strings.ToUpper(strings.ReplaceAll(key, delimiter, "_"))
+	if name == "" {
+		name = strings.ToUpper(strings.ReplaceAll(key, delimiter, "_"))
 	}
 	if name == "" {
 		return nil
+	}
+	if prefix != "" {
+		name = prefix + name
 	}
 	mValue.nameInEnv = name
 	mValue.envDefault = defaultStr
