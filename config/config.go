@@ -61,6 +61,7 @@ type Processor struct {
 	ignoreErr    bool
 	useFlag      bool
 	boundFlags   map[string]bool
+	fileFields   map[string]bool
 }
 
 // InitConfig passes in a structure pointer.
@@ -120,7 +121,7 @@ func (c *Processor) applyDefaults() error {
 			value.value = value.field.Interface()
 			continue
 		}
-		if value.kind == originEnv || !value.field.IsZero() {
+		if value.kind == originEnv || c.fileFields[key] || !value.field.IsZero() {
 			continue
 		}
 		for _, fallback := range []struct {

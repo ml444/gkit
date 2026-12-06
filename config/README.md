@@ -27,7 +27,7 @@ For a map default of `a:1,b:2`, a file containing `{"values":{"a":9}}` does not 
 
 Defaults are converted only when needed. A file value of `8`, an explicit flag, or an environment value prevents an unused invalid tag default such as `bad` from failing loading. Explicit flag/environment zero values also block defaults. Invalid defaults that are actually needed still return errors under the existing `WithIgnoreError` policy.
 
-`FileLoader.Unmarshal` is unchanged and called once with the original target. It may merge, overwrite or rebuild that object; cleared initial values are not restored. No presence interface or custom-loader migration is required. The current interface cannot distinguish explicit file zero values from missing fields, so file `false`, `0`, empty strings and null retain the existing zero-value fallback behavior.
+`FileLoader.Unmarshal` returns field presence information along with decoding. Explicit file values, including false, 0, empty strings and null, block tag defaults. Custom loaders must migrate and return the names of present fields.
 
 ## QUICK TO USE
 Customize a config structure, then call the `config.Init Config` method 

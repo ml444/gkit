@@ -6,7 +6,7 @@ import (
 )
 
 type FileLoader interface {
-	Unmarshal(in []byte, out interface{}) error
+	Unmarshal(in []byte, out interface{}) (map[string]bool, error)
 }
 
 // LoadFile load the configuration through the configuration file,
@@ -36,7 +36,7 @@ func (c *Processor) LoadFile() error {
 	if err != nil {
 		return err
 	}
-	err = c.fileLoader.Unmarshal(yamlFile, c.v)
+	c.fileFields, err = c.fileLoader.Unmarshal(yamlFile, c.v)
 	if err != nil {
 		return err
 	}

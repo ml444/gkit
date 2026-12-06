@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -525,7 +526,56 @@ func TestTypedConfigAndNegativeFlags(t *testing.T) {
 
 type reviewJSONLoader struct{}
 
-func (reviewJSONLoader) Unmarshal(b []byte, v interface{}) error { return json.Unmarshal(b, v) }
+func (reviewJSONLoader) Unmarshal(b []byte, v interface{}) (map[string]bool, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, v); err != nil {
+		return nil, err
+	}
+	present := make(map[string]bool, len(raw))
+	collectTestPresence(reflect.TypeOf(v), raw, "", present)
+	return present, nil
+}
+
+func collectTestPresence(t reflect.Type, raw map[string]json.RawMessage, prefix string, out map[string]bool) {
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return
+	}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		name := strings.Split(f.Tag.Get("json"), ",")[0]
+		if name == "" {
+			name = f.Name
+		}
+		data, ok := raw[name]
+		if !ok {
+			continue
+		}
+		key := f.Name
+		if prefix != "" {
+			key = prefix + "__" + key
+		}
+		out[key] = true
+		ft := f.Type
+		for ft.Kind() == reflect.Ptr {
+			ft = ft.Elem()
+		}
+		if ft.Kind() == reflect.Struct {
+			var child map[string]json.RawMessage
+			if json.Unmarshal(data, &child) == nil {
+				collectTestPresence(ft, child, key, out)
+			}
+		}
+	}
+}
 
 func TestRegressionFileZeroPriority(t *testing.T) {
 	t.Setenv("GKIT_REVIEW_FILE_ZERO", "")
@@ -714,13 +764,16 @@ type overwritingDefaultsLoader struct {
 	calls  int
 }
 
-func (l *overwritingDefaultsLoader) Unmarshal(data []byte, out any) error {
+func (l *overwritingDefaultsLoader) Unmarshal(data []byte, out any) (map[string]bool, error) {
 	l.calls++
 	if out != l.target {
-		return errors.New("loader did not receive the original target")
+		return nil, errors.New("loader did not receive the original target")
 	}
 	reflect.ValueOf(out).Elem().SetZero()
-	return json.Unmarshal(data, out)
+	if err := json.Unmarshal(data, out); err != nil {
+		return nil, err
+	}
+	return map[string]bool{}, nil
 }
 
 func TestDefaultSelectionWithSharedFlagSet(t *testing.T) {

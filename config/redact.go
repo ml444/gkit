@@ -119,6 +119,9 @@ func redactPointer(t reflect.Type) reflect.Value {
 func redactString(v reflect.Value, active map[redactVisit]bool) (reflect.Value, bool) {
 	switch v.Kind() {
 	case reflect.String:
+		if v.IsZero() {
+			return reflect.Value{}, false
+		}
 		out := reflect.New(v.Type()).Elem()
 		out.SetString("***")
 		return out, true

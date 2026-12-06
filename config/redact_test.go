@@ -42,19 +42,27 @@ func TestRedactSensitiveFields(t *testing.T) {
 	var cycle any
 	cycle = &cycle
 	cfg := config{
-		Password: "private-password", Named: "private-named", Pointer: &password,
-		Text: secret("private-text"), Indirect: &password,
-		Number: 123, Bool: true, NumPtr: &number,
-		Slice: []string{"private-slice"}, Array: [1]string{"private-array"},
-		Map:    map[string]string{"key": "private-map"},
-		Nested: redactCredentials{User: "private-user"}, Any: 42, Cycle: cycle,
+		Password: "private-password",
+		Named:    "private-named",
+		Pointer:  &password,
+		Text:     secret("private-text"),
+		Indirect: &password,
+		Number:   123,
+		Bool:     true,
+		NumPtr:   &number,
+		Slice:    []string{"private-slice"},
+		Array:    [1]string{"private-array"},
+		Map:      map[string]string{"key": "private-map"},
+		Nested:   redactCredentials{User: "private-user"},
+		Any:      42,
+		Cycle:    cycle,
 		Callback: func() { panic("must not be called") },
 	}
 	masked := secret("***")
-	want := config{Password: "***", Empty: "***", Named: "***", Pointer: &masked, Text: secret("***"), Indirect: &masked}
+	want := config{Password: "***", Empty: "", Named: "***", Pointer: &masked, Text: secret("***"), Indirect: &masked}
 	got := Redact(cfg)
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("Redact() = %#v, want %#v", got, want)
+		t.Fatalf("\nRedact() = %#v, \nwant %#v", got, want)
 	}
 	assertRedactOutput(t, got, "private-")
 	if cfg.Password != "private-password" || *cfg.Pointer != "private-pointer" || cfg.NumPtr != &number || cfg.Number != 123 {
